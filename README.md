@@ -1,0 +1,81 @@
+# move-browser-editor
+
+Edit Ableton Move clips in a browser. Runs on this computer.
+
+Start: double-click `run.command`, or run `python3 server.py` and open http://localhost:8765.
+Needs Python 3.9+, an SSH host called `movedevice` in `~/.ssh/config` (or pass `--host`), and Schwung 1.12 on the Move.
+
+**The set that is open on the Move is live.** What you change here happens on the Move, and what you change or record
+there shows up here. The text next to the buttons says "Live both ways", or what is in the way.
+
+**Clips, playing and sets**
+
+- A pulsing border marks each clip that plays, a blinking dashed one a clip that is about to start or stop. The white
+  outline is the clip shown below.
+- Click a clip to launch it. The Move does it, at the next bar. While the Move is stopped, launching a clip starts it, as
+  it does there. A clip that plays already is only shown, not started over. Shift-click shows any clip without launching
+  it, but it can only be edited while it is the one its track plays.
+- Click an empty slot to stop its track at the next bar and make a new clip there. The first note makes the clip, one bar
+  long, and as on the Move it plays at once: it cuts off the old clip if that is still playing, and starts the Move if it
+  was stopped. Undo of that note takes the clip away again. Making a clip needs Editor Link. Shift-click on an empty slot
+  only stops the track, and the editor stays on the clip it shows. Slots on audio tracks can only be used to stop them.
+- A clip that is about to stop or be replaced can't be edited in its last bar: a step pressed just after the bar line
+  would make a new clip in the other slot. Click the clip to keep it playing.
+- To copy a clip, click ⧉ on it and then the slot to put it in (Esc cancels), or press Cmd+C and, in another slot, Cmd+V.
+  The Move does it with its Copy button, in about half a second: what was in that slot is replaced, and nothing starts or
+  stops, except that a clip pasted in the slot you have just picked plays from the next bar if its track hadn't stopped yet.
+  Works between drum and melodic tracks too; the notes keep their pitch. What is pasted is the clip as it is at that
+  moment, also if it was changed after Cmd+C. Undo brings back what was there, as long as nothing else was changed since.
+  Audio clips only go to audio tracks. Pasting notes there makes the Move bounce them to a new sample, so that is left to
+  the Move itself. Copying works within the open set only.
+- × on a clip deletes it, like Delete and its pad on the Move, and its slot is ready for a new one. Undo brings it back, as long as nothing else was changed
+  since. To only empty a clip, select all its notes (Cmd+A) and press Delete.
+- ▶ and ■, or Space, start and stop the Move.
+- Click a set in the list to open it on the Move, which stops nothing by itself: playback goes on with the new set. If you
+  open one on the Move, the editor follows. ✎ renames a set. Sets synced with Ableton Cloud can't be renamed here.
+
+**Editing**
+
+- The Move has to be in step view with a 1/16 grid, on the clip shown here (a click on it does that), and not recording.
+- Edits are made with the Move's own pads, steps, arrows, Volume, wheel and buttons, so its Undo works too. Before each
+  press the editor checks on the Move's lights which pad and bar are showing, and stops if it can't tell.
+- − and + remove or add a bar at the end. A removed bar keeps its notes, and they come back with the bar.
+- **Double loop** repeats the clip after itself, up to 16 bars. Notes left in a removed bar are cleared first, so they
+  don't end up under the copy, and stay cleared. Undo straight afterwards takes the copy back exactly; later, it goes back
+  to the old length.
+- **Duplicate clip** copies the clip to the next empty slot. The Move and the editor both go to the copy. To take it
+  back, press Undo on the Move, then click a clip.
+- Point at a line in the velocity lane to see which notes it belongs to: they light up in the grid, and their names and
+  velocity show on the left. Dragging there changes all the lit notes. To change just one of several that start together,
+  select it first.
+- **Scale lock** (melodic clips) shows only the notes of the set's scale, and new notes can only go there. Dragging or the
+  up and down arrows move notes by steps of the scale, so a chord stays in it; Shift + arrow is an octave. Notes outside the
+  scale that a clip already has keep a row of their own, in a dimmer grey; moved up or down they join the scale. Click it
+  again to show all notes. The browser remembers the choice. Key and scale are set on the Move (Shift + step 9).
+- Melodic clips work the same way, with Editor Link loaded. Notes can be in any octave and outside the scale; the octave
+  the pads are set to stays as it is. A note that differs from the others in its step (time, length or velocity) is
+  made in an empty step nearby and moved into place, so the bar needs one empty step for that. Tested with the pads set
+  to In Key and a seven-note scale; other layouts are handled but have only been tried in simulation.
+- A note can't reach past the end of the clip: the Move would split it. There it can come out up to 1/40 beat short.
+- Notes before or after the loop are shown but can't be changed: a press on a step out there would make the loop longer.
+  **Loop from bar** moves the loop and keeps its length. **Bars** takes any length in 1/16 steps, such as 1.5.
+- Any time signature works. It is set on the Move, in Workflow Settings (Shift + step 3), and the editor follows. Clips
+  made before keep their length, so they may not be whole bars in the new one. Tried in 3/4, 5/4, 7/8 and 11/8.
+- Can't be changed live, so only shown: clips whose loop doesn't start on a 1/16 step, audio clips.
+- A note played right on the first beat is sometimes recorded a hair before the loop starts. The Move's steps can't reach
+  such a note, so it can't be changed here. Double loop adds its copy, unless that pad or pitch has another on that step.
+- The Move's own limits: two hits on one pad within the same step can only be deleted together, and a hit with recorded
+  pressure can't be moved to another pad, past another hit or more than a beat away. On melodic tracks the same pitch
+  twice in one step can't be changed, and a note with recorded pressure or bend only together with the rest of its step.
+
+**A set that can't be opened on the Move** (without a live connection) is edited as a file: **Save to Move** writes it, after copying the current version to
+`backups/<set id>/`. "Restore backup" goes back. A save is refused if the clips you edited also changed on the Move.
+Pressure, pitch bend and clip automation are preserved.
+
+**Editor Link** (`module/`) is a small Schwung effect, loaded in a Master FX slot of the set. It only reads, leaves the
+sound alone, and works with Schwung 1.12.0 only. Without it, only adding and removing drum hits is live, and changes made on
+the Move show up when it saves, about 10 seconds later. Build it with `ZIG=/path/to/zig module/build.sh`.
+
+Files: `server.py` (web server, SSH, backups), `device.py` (runs on the Move per request), `live.py` (runs on the Move
+while the editor is open: `Steps`, `Editor` and `Keys` edit notes, `Panel` launches clips and opens sets), `song.py`
+(Song.abl edits), `static/` (interface). Tests: `python3 -m unittest`.

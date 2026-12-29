@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en" data-version="{{version}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Move Browser Editor</title>
+<style>
+:root{color-scheme:dark;--bg:#17181a;--panel:#202225;--line:#34373b;--text:#e8e8e6;--dim:#9b9fa5;--accent:#f0a03c}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:grid;grid-template-columns:210px 1fr;background:var(--bg);color:var(--text);font:13px/1.4 system-ui,sans-serif}
+[hidden]{display:none!important}
+button,select,input{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:4px 9px}
+button{cursor:pointer}button:hover:not(:disabled){border-color:var(--dim)}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#save:not(:disabled){background:var(--accent);border-color:var(--accent);color:#17181a;font-weight:600}
+aside{border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+aside h1{font-size:13px;margin:0;padding:14px 12px 8px}
+#sets{overflow:auto;padding:0 6px 10px;flex:1}
+#sets div{display:flex;border-radius:5px}#sets div:hover{background:var(--panel)}#sets div.on{background:var(--line)}
+#sets button{background:none;border-color:transparent;padding:5px 7px}
+#sets button:first-child{display:flex;justify-content:space-between;gap:6px;flex:1;min-width:0;text-align:left}
+#sets span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#sets small{color:var(--accent);white-space:nowrap}
+#sets .pen{color:var(--dim);opacity:0}#sets div:hover .pen,#sets .on .pen,#sets .pen:focus-visible{opacity:1}#sets .pen:hover{color:var(--text)}
+#sets input{flex:1;min-width:0;padding:4px 6px;user-select:text}
+#play,#halt{width:34px;height:30px;padding:0;color:var(--text)}#play[aria-pressed=true]{color:#7fcf7a;border-color:#7fcf7a}
+main{display:flex;flex-direction:column;min-width:0;min-height:0}
+header,.bar{display:flex;align-items:center;gap:8px;padding:9px 14px;flex-wrap:wrap}
+header h2{margin:0;font-size:17px}header span,.bar label,.hint{color:var(--dim)}.grow{flex:1}
+#banner{margin:8px 14px;padding:0 10px;flex:none;height:34px;line-height:34px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:5px;background:#3d3018;color:#ffd798}#banner.empty{visibility:hidden}#banner.err{background:#4a2224;color:#ffc9c9}
+#clips{display:grid;grid-template-columns:92px repeat(8,minmax(0,1fr));gap:4px;padding:0 14px 8px}
+#clips div{align-self:center;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#clips .slot{position:relative;height:32px;overflow:visible}
+#clips .slot button:first-child{width:100%;height:100%;padding:2px;overflow:hidden;position:relative;color:var(--dim)}
+#clips .on button:first-child{outline:2px solid var(--text);outline-offset:2px}#clips button.dirty::after{content:"";position:absolute;right:3px;top:3px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+#clips .slot::after{content:"";position:absolute;inset:0;border:2px solid var(--c);border-radius:5px;opacity:0;pointer-events:none}
+#clips .now::after{opacity:.5}#clips .playing::after{opacity:var(--pulse);box-shadow:0 0 7px var(--c)}
+#clips .next::after,#clips .ending::after{border-style:dashed;opacity:var(--blink);box-shadow:none}
+#clips .stop:not(:disabled):hover::before{content:"■"}#clips .stop.idle:not(:disabled):hover::before{content:"+"}
+#clips .x{position:absolute;right:2px;top:2px;z-index:1;width:17px;height:17px;padding:0;line-height:13px;font-size:12px;color:var(--text);opacity:0}
+#clips .copy{right:21px}#clips .copy:hover{background:var(--line)!important}
+#clips .copied button:first-child{outline:2px dashed var(--text);outline-offset:2px}#clips.placing .stop::before{content:none!important}
+#clips.placing .slot:not(.copied) button:not(:disabled):hover::before{content:"Paste"!important;position:absolute;inset:0;display:grid;place-items:center;background:#17181acc;color:var(--text)}
+#clips .slot:hover .x,#clips .x:focus-visible{opacity:1}#clips .x:hover{background:#7a2f33}
+#clips svg{width:100%;height:100%;display:block}
+#lock{display:inline-flex;align-items:center;gap:6px;color:var(--dim)}#lock[hidden]{display:none}#lock[aria-pressed=true]{color:var(--text);border-color:var(--text)}
+#lock[aria-pressed=true] path+path,#lock[aria-pressed=false] rect+path{display:none}
+.bar{border-top:1px solid var(--line)}.bar input[type=number]{width:74px}.bar label{display:flex;align-items:center;gap:5px}
+#edit{position:relative;flex:1;min-height:180px}#cv{position:absolute;inset:0;pointer-events:none}#scroll{position:absolute;inset:0;overflow:auto;touch-action:none}
+.hint{padding:6px 14px;border-top:1px solid var(--line);font-size:12px}
+#transport{color:#7fcf7a}#transport.warn{color:var(--accent)}
+#head{position:absolute;top:0;bottom:0;left:0;width:2px;background:#fff;pointer-events:none;will-change:transform}
+#empty{margin:auto;color:var(--dim)}
+</style></head><body>
+<aside><h1>Sets on your Move</h1><div id="sets"></div></aside>
+<main>
+<div id="top" hidden><header><button id="play" aria-label="Play" title="Play (Space)">▶</button><button id="halt" aria-label="Stop" title="Stop (Space)">■</button><h2 id="name"></h2><span id="info"></span><span class="grow"></span>
+<select id="backups" aria-label="Restore a backup"></select><button id="reload">Reload</button><button id="save">Save to Move</button></header></div>
+<div id="clips" style="--pulse:1;--blink:1"></div>
+<div class="bar" id="tools" hidden>
+<label>Grid <select id="grid"><option value="1">1/4</option><option value="0.5">1/8</option><option value="0.3333333333333333">1/8T</option><option value="0.25" selected>1/16</option><option value="0.16666666666666666">1/16T</option><option value="0.125">1/32</option></select></label>
+<label>Loop from bar <input id="ls" type="number" min="1" step="0.25"></label><label>Bars <input id="ll" type="number" min="0.25" step="0.25"></label><button id="less" aria-label="Remove the last bar">−</button><button id="more" aria-label="Add a bar" title="Add a bar at the end">+</button>
+<button id="lock" aria-pressed="false" hidden><svg width="14" height="12" viewBox="0 0 14 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="5.5" width="8.5" height="6" rx="1.2" fill="currentColor" stroke="none"/><path d="M2.8 5.5V3.4a2.45 2.45 0 0 1 4.9 0v2.1"/><path d="M7.7 5.5V3.4a2.45 2.45 0 0 1 4.9 0v1.4"/></svg>Scale lock</button>
+<button id="dbl">Double loop</button><button id="dup">Duplicate clip</button>
+<span id="transport"></span>
+<span class="grow"></span><button id="undo">Undo</button><button id="redo">Redo</button><label>Zoom <input id="zoom" type="range" min="16" max="240" value="70"></label></div>
+<div id="edit" hidden><canvas id="cv"></canvas><div id="head" hidden></div><div id="scroll" tabindex="0" aria-label="Note editor"><div id="spacer"></div></div></div>
+<div id="banner" role="status" class="empty"></div>
+<div class="hint" id="hint" hidden></div>
+<div id="empty">Pick a set to start editing.</div>
+</main><script src="/app.js"></script></body></html>

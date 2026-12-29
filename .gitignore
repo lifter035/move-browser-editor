@@ -1,0 +1,6 @@
+# Copies of your own sets, made before saving
+backups/
+
+__pycache__/
+*.pyc
+.DS_Store

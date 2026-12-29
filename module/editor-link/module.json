@@ -1,0 +1,14 @@
+{
+  "id": "editor-link",
+  "name": "Editor Link",
+  "abbrev": "EL",
+  "version": "0.1.0",
+  "dsp": "editor-link.so",
+  "api_version": 1,
+  "component_type": "audio_fx",
+  "capabilities": {
+    "chainable": true,
+    "component_type": "audio_fx",
+    "ui_hierarchy": { "levels": { "root": { "name": "Editor Link", "params": [], "knobs": [] } } }
+  }
+}
