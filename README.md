@@ -74,7 +74,26 @@ Pressure, pitch bend and clip automation are preserved.
 
 **Editor Link** (`module/`) is a small Schwung effect, loaded in a Master FX slot of the set. It only reads, leaves the
 sound alone, and works with Schwung 1.12.0 only. Without it, only adding and removing drum hits is live, and changes made on
-the Move show up when it saves, about 10 seconds later. Build it with `ZIG=/path/to/zig module/build.sh`.
+the Move show up when it saves, about 10 seconds later.
+
+To install it (a built copy is included, so there is nothing to compile):
+
+1. Check that the Move has Schwung 1.12.0. On any other version Editor Link does nothing.
+2. In this folder, copy it to the Move, with the same SSH host as above:
+
+   ```bash
+   scp -r module/editor-link movedevice:/data/UserData/schwung/modules/audio_fx/
+   ```
+
+3. On the Move, open the set you want to edit and hold **Shift + Volume + Menu** to open Schwung's Master FX. If it was
+   open already, leave it and open it again: the list of effects is only read then. No restart is needed.
+4. Go to an empty **FX** slot (not Send A or Send B) and choose **Editor Link**. It has no settings.
+5. Leave the Schwung screen, reload the editor and click a clip. It should say "Live both ways".
+
+Copying is needed once. Steps 3 and 4 are needed once in each set you want to edit. To copy a newer version over it later,
+first take Editor Link out of its slot in the open set.
+
+To build it yourself: `ZIG=/path/to/zig module/build.sh`.
 
 Files: `server.py` (web server, SSH, backups), `device.py` (runs on the Move per request), `live.py` (runs on the Move
 while the editor is open: `Steps`, `Editor` and `Keys` edit notes, `Panel` launches clips and opens sets), `song.py`
