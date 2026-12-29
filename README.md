@@ -3,7 +3,14 @@
 Edit Ableton Move clips in a browser. Runs on this computer.
 
 Start: double-click `run.command`, or run `python3 server.py` and open http://localhost:8765.
-Needs Python 3.9+, an SSH host called `movedevice` in `~/.ssh/config` (or pass `--host`), and Schwung 1.12 on the Move.
+Needs Python 3.9+ on this computer and Schwung 1.12 on the Move.
+
+It reaches the Move over SSH, under the name `movedevice`. Schwung's
+[desktop installer](https://github.com/charlesvestal/schwung-installer) sets that up, so there is nothing to do. If the editor can't reach the Move later, its address may have changed since then:
+start with `python3 server.py --host move.local`.
+
+Schwung's command-line script doesn't set that name up. After installing with it, start with
+`python3 server.py --host ableton@move.local`.
 
 **The set that is open on the Move is live.** What you change here happens on the Move, and what you change or record
 there shows up here. The text next to the buttons says "Live both ways", or what is in the way.
@@ -79,7 +86,7 @@ the Move show up when it saves, about 10 seconds later.
 To install it (a built copy is included, so there is nothing to compile):
 
 1. Check that the Move has Schwung 1.12.0. On any other version Editor Link does nothing.
-2. In this folder, copy it to the Move, with the same SSH host as above:
+2. In this folder, copy it to the Move. If you start the editor with `--host`, use that name instead of `movedevice`:
 
    ```bash
    scp -r module/editor-link movedevice:/data/UserData/schwung/modules/audio_fx/
