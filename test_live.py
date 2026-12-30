@@ -1,9 +1,10 @@
+import math
 import random
 import threading
 import unittest
 import struct
 from types import SimpleNamespace
-from live import Clock, Editor, Keys, Link, Presser, Steps
+from live import Clock, Editor, Keys, Link, Presser, Steps, Tracks
 
 
 class T(unittest.TestCase):
@@ -16,9 +17,9 @@ class T(unittest.TestCase):
         self.assertTrue(c.update(True, 1, 300 * period))   # restarted
         c.update(False, 1, 301 * period); self.assertIsNone(c.beat(301 * period))
 
-    def fake(self, notes=(), bars=1, page=0, track=0, slot=1, drum=1, step=.25, mode="2", loop_mode=False, kit=False, start=0, meter=(4, 4)):
+    def fake(self, notes=(), bars=1, page=0, track=0, slot=1, drum=1, step=None, mode="2", loop_mode=False, kit=False, start=0, meter=(4, 4), rate=4, busy=0):
         """A stand-in for Move's step view, with the behaviour measured on the device (2.1.0, Schwung 1.12.0)."""
-        size = 16 * meter[0] // meter[1]; long = size / 4; per = -(-size // 16)                  # a bar's steps, beats and pages
+        long = 4 * meter[0] / meter[1]; size = round(long * rate); row = 16 if rate % 3 else 12; per = -(-size // row)     # a bar's beats, steps and pages
         class Move:
             def __init__(m):
                 m.t, m.notes, m.start, m.end = 0.0, [list(n) for n in notes], round(start * long, 6), round((start + bars) * long, 6)
@@ -30,7 +31,7 @@ class T(unittest.TestCase):
             def nap(m, s): m.t += s
             def info(m):
                 b = bytearray(952); b[:7] = b"MOVEINF"; struct.pack_into("<I", b, 20, 2); b[28] = 1
-                struct.pack_into("b", b, 34, track); b[36:38] = bytes(meter); struct.pack_into("<f", b, 288, step)
+                struct.pack_into("b", b, 34, track); b[36:38] = bytes(meter); struct.pack_into("<fB", b, 288, step or 1 / rate, rate % 3 == 0)
                 struct.pack_into("Bbbb", b, 296 + track * 164, 1, m.where[1], 1, drum)
                 for i in m.slots: b[296 + track * 164 + 4 + i * 20] = 1
                 struct.pack_into("<BBhffff", b, 296 + track * 164 + 4 + slot * 20, 1, 1, 0, m.start, m.end, m.start, m.end)
@@ -49,11 +50,11 @@ class T(unittest.TestCase):
             def keep(m, what): m.past.append((what, [list(n) for n in m.notes], m.start, m.end))      # an undo step
             def say(m, w): m.words = (m.words[0] + 1, w)
             def length_shown(m): return m.words[1].startswith("Note Length")
-            def cell(m, k): return [n for n in m.notes if n[0] == m.sel and k * .25 <= n[1] < k * .25 + .25]
+            def cell(m, k): return [n for n in m.notes if n[0] == m.sel and k / rate - 1e-9 <= n[1] < (k + 1) / rate - 1e-9]
             def cap(m, n):
                 after = [o[1] for o in m.notes if o is not n and o[0] == n[0] and o[1] > n[1]]
-                n[2] = max(.025, min([n[2]] + [a - n[1] for a in after]))
-                if n[1] < m.end < n[1] + n[2] - 1e-6:                                      # split at the clip's end
+                n[2] = min([n[2]] + [max(.1 / rate, a - n[1]) for a in after])
+                if n[1] < m.end < n[1] + n[2] - 1e-6 and id(n) not in m.out:                # split at the clip's end, unless it was past it already
                     m.notes.append([n[0], m.start - 2.6e-7, n[1] + n[2] - m.end, n[3], False]); n[2] = m.end - n[1]
             def go(m, s):
                 m.kit = False
@@ -78,13 +79,13 @@ class T(unittest.TestCase):
                     if other is not None or twice: m.keep("Loop"); m.start, m.end = min(k, k if other is None else other) * long, max(k, k if other is None else other) * long + long
                 elif st == 0x90 and 16 <= d1 < 32:
                     assert m.held is None
-                    in_bar = m.bar % per * 16 + d1 - 16; assert in_bar < size
-                    k = m.bar // per * size + in_bar; m.keep("Notes toggled")
+                    in_bar = m.bar % per * row + self.button(d1 - 16, rate); assert in_bar < size
+                    k = m.bar // per * size + in_bar; m.keep("Notes toggled"); m.debt = {}; m.out = {id(n) for n in m.cell(k) if n[1] + n[2] > m.end + 1e-6}
                     m.held, m.since, m.used, m.new, m.dead, m.louder = m.cell(k), m.t, False, False, False, False; m.say("Kit")
                     if not m.held:
-                        n = [m.sel, k * .25, .25, 100.0, False]; m.notes.append(n); m.held, m.new = [n], True
-                        if k * .25 >= m.end: m.end = (m.bar // per + 1) * long                # outside the loop: it grows
-                        if k * .25 < m.start: m.start = m.bar // per * long
+                        n = [m.sel, k / rate, 1 / rate, 100.0, False]; m.notes.append(n); m.held, m.new = [n], True; m.out.add(id(n))
+                        if k / rate >= m.end - 1e-9: m.end = (m.bar // per + 1) * long        # outside the loop: it grows
+                        if k / rate < m.start - 1e-9: m.start = m.bar // per * long
                         m.cap(n)
                 elif st == 0x80 and 16 <= d1 < 32:
                     if not m.new and not m.used and m.t - m.since < .5: m.notes = [n for n in m.notes if not any(n is h for h in m.held)]
@@ -100,7 +101,7 @@ class T(unittest.TestCase):
                     else:
                         m.used = True; m.say("Notes nudged")
                         for n in m.held:
-                            n[1] = round(n[1] + s * (.0025 if m.shift else .025), 6); assert m.start <= n[1] < m.end
+                            n[1] = round(n[1] + s * (.01 if m.shift else .1) / rate, 11); assert m.start - 1e-9 <= n[1] < m.end
                             for o in m.notes:
                                 if o[0] == n[0]: m.cap(o)
                 elif st == 0xB0 and d1 in (79, 14):
@@ -114,10 +115,34 @@ class T(unittest.TestCase):
                         for n in m.held:
                             was = list(n)
                             if d1 == 79: n[3] = max(1.0, min(127.0, n[3] + v * 105 / 109)); m.louder = True
-                            else: n[2] += v * .025; m.cap(n)
+                            else: n[2] = self.wheel(m.debt, n, v, rate); m.cap(n)
                             m.used |= n != was
-        m = Move()
+        m = Move(); self.slow(m, busy)
         return m, Steps(m, nap=m.nap, read=m.info, surface=m, clock=lambda: m.t)
+
+    @staticmethod
+    def slow(m, busy):
+        """Move can be up to 0.1 s behind with what was pressed, and then do several presses at once."""
+        if not busy: return
+        do, queue, rnd = m.packet, [], random.Random(3)
+        def nap(s):
+            end = m.t + s
+            while queue and queue[0][0] <= end: t, b = queue.pop(0); m.t = max(m.t, t); do(*b)
+            m.t = end
+        m.packet = lambda *b: queue.append((max(queue[-1][0] if queue else 0, m.t + rnd.choice((0, 0, 0, rnd.uniform(0, busy)))), b)); m.nap = nap
+
+    @staticmethod
+    def button(i, rate):
+        """Which of the page's steps a button is. With triplets every fourth button is dead."""
+        assert rate % 3 or i % 4 < 3
+        return i if rate % 3 else i - i // 4
+
+    @staticmethod
+    def wheel(debt, n, v, rate):
+        """A click is 1/40 beat on every grid. The shortest is a tenth of a step; clicks past that have to be turned back first."""
+        to, least = n[2] + debt.get(id(n), 0) + v * .025, .1 / rate
+        debt[id(n)] = min(0, to - least)
+        return max(least, to)
 
     @staticmethod
     def bar_name(page, per):
@@ -129,7 +154,7 @@ class T(unittest.TestCase):
 
     def test_steps(self):
         m, s = self.fake(bars=2, page=1)
-        self.assertIsNone(s.press(0, 1, [[39, 22], [39, 6], [51, 15]]))
+        self.assertIsNone(s.press(0, 1, [[39, 5.5], [39, 1.5], [51, 3.75]]))
         self.assertEqual(sorted((n[0], n[1]) for n in m.notes), [(39, 1.5), (39, 5.5), (51, 3.75)])
         self.assertEqual(sum(b[0] == 0x90 for b in m.sent), sum(b[0] == 0x80 for b in m.sent))
         self.assertEqual(m.end, 8)
@@ -138,17 +163,17 @@ class T(unittest.TestCase):
         # The bug: with an empty bar past the end on screen, a press made the clip longer.
         for page in (1, 2, 7):
             m, s = self.fake([[37, 3.375, .25, 45.0, False]], page=page)
-            self.assertIsNone(s.press(0, 1, [[39, 2]])); self.assertEqual(m.end, 4); self.assertIn([39, .5, .25, 100.0, False], m.notes)
+            self.assertIsNone(s.press(0, 1, [[39, .5]])); self.assertEqual(m.end, 4); self.assertIn([39, .5, .25, 100.0, False], m.notes)
             m, e = self.move([[37, 3.375, .25, 45.0, False]], page=page)
             self.assertIsNone(e.apply(0, 1, [[[37, 3.375, .25, 45], [39, 3.375, .25, 45]]]))
             self.assertEqual((m.end, m.bar), (4, 0)); self.check(m, [[39, 3.375, .25, 45]])
 
     def test_loop_that_starts_later(self):
         # A press before the start would move the start there.
-        m, s = self.fake(start=1); self.assertIsNone(s.press(0, 1, [[36, 16]])); self.assertEqual((m.start, m.end, m.notes[0][1]), (4, 8, 4.0))
-        m, s = self.fake(start=1); self.assertEqual((s.press(0, 1, [[36, 15]]), m.sent), ("before", []))
-        m, s = self.fake(start=.25); self.assertIsNone(s.press(0, 1, [[36, 4]])); self.assertEqual((m.start, m.end), (1, 5))   # in the middle of a bar
-        m, s = self.fake(start=.26); self.assertEqual((s.press(0, 1, [[36, 5]]), m.sent), ("start", []))
+        m, s = self.fake(start=1); self.assertIsNone(s.press(0, 1, [[36, 4]])); self.assertEqual((m.start, m.end, m.notes[0][1]), (4, 8, 4.0))
+        m, s = self.fake(start=1); self.assertEqual((s.press(0, 1, [[36, 3.75]]), m.sent), ("before", []))
+        m, s = self.fake(start=.25); self.assertIsNone(s.press(0, 1, [[36, 1]])); self.assertEqual((m.start, m.end), (1, 5))   # in the middle of a bar
+        m, s = self.fake(start=.26); self.assertEqual((s.press(0, 1, [[36, 1.25]]), m.sent), ("start", []))
         for made in (self.move, self.keys):
             outside, early, A = [39, 3.0, .25, 100.0, False], [44, 4 - 2.6e-7, .1, 100.0, False], [39, 5.0, .25, 100.0, False]
             for op, why in (([outside[:4], None], "before"), ([None, [40, 3.5, .25, 100.0]], "before"), ([A[:4], [39, 2.0, .25, 100.0]], "before"), ([[44, 3.9779, .0221, 127.0], None], "before"), ([early[:4], None], "early")):
@@ -187,9 +212,9 @@ class T(unittest.TestCase):
         m, s = self.fake(); m.pad = lambda: 50                                           # the pad can't be selected
         self.assertEqual((s.press(0, 1, [[36, 0]]), m.notes), ("pad", []))
         m, s = self.fake(bars=2); m.text = lambda: (1, "Kit")                            # the bar can't be confirmed
-        self.assertEqual((s.press(0, 1, [[36, 16]]), m.notes), ("bar", []))
-        m, s = self.fake(bars=2); s.press(0, 1, [[36, 16]]); m.bar, m.hand = 0, 1      # someone paged by hand
-        self.assertIsNone(s.press(0, 1, [[36, 20]])); self.assertEqual(sorted(n[1] for n in m.notes), [4, 5])
+        self.assertEqual((s.press(0, 1, [[36, 4]]), m.notes), ("bar", []))
+        m, s = self.fake(bars=2); s.press(0, 1, [[36, 4]]); m.bar, m.hand = 0, 1       # someone paged by hand
+        self.assertIsNone(s.press(0, 1, [[36, 5]])); self.assertEqual(sorted(n[1] for n in m.notes), [4, 5])
 
     def test_bars(self):
         for a, b in ((1, 3), (3, 1), (1, 16), (2, 2), (.75, 1)):
@@ -204,7 +229,7 @@ class T(unittest.TestCase):
             m, s = self.fake([A], start=start, bars=bars, page=3)
             self.assertIsNone(s.region(0, 1, first * 4, end * 4)); self.assertEqual((m.start, m.end, m.loop_on, m.down, m.notes), (first * 4, end * 4, False, set(), [A]))
             self.assertEqual(len(m.past), 1); m.sent.clear(); self.assertIsNone(s.region(0, 1, first * 4, end * 4)); self.assertEqual(m.sent, [])      # one undo step; already there
-            self.assertIsNone(s.press(0, 1, [[36, first * 16 + 4]])); self.assertEqual((m.start, m.end), (first * 4, end * 4))
+            self.assertIsNone(s.press(0, 1, [[36, first * 4 + 1]])); self.assertEqual((m.start, m.end), (first * 4, end * 4))
         for first, end in ((2, 2), (3, 1), (-1, 1), (15, 17)):
             m, s = self.fake([A]); self.assertEqual((s.region(0, 1, first * 4, end * 4), m.sent), ("long", []))
         m, s = self.fake([A]); m.loop_mode = lambda: False                               # Loop Mode doesn't come on: no step is pressed
@@ -216,7 +241,7 @@ class T(unittest.TestCase):
                 ((5, 4), 16, (1, 0), "Bar 1 Page 2", 4), ((5, 4), 19, (1, 3), "Bar 1 Page 2", 4.75), ((5, 4), 20, (2, 0), "Bar 2 Page 1", 5), ((11, 8), 43, (3, 5), "Bar 2 Page 2", 10.75), ((4, 4), 16, (1, 0), "Bar 2", 4)):
             m, s = self.fake(bars=3, page=2, meter=meter); self.assertEqual(s.place(cell), at)
             page = [c for c in range(64) if s.place(c)[0] == at[0]]; self.assertTrue(all(list(s.beside(c)) == page for c in page))
-            self.assertIsNone(s.press(0, 1, [[36, cell]])); self.assertEqual((m.notes[0][1], m.end), (t, 3 * meter[0] * 4 / meter[1])); self.assertEqual(self.bar_name(m.bar, 1 + (meter[0] * 16 // meter[1] > 16)), name)
+            self.assertIsNone(s.press(0, 1, [[36, cell / 4]])); self.assertEqual((m.notes[0][1], m.end), (t, 3 * meter[0] * 4 / meter[1])); self.assertEqual(self.bar_name(m.bar, 1 + (meter[0] * 16 // meter[1] > 16)), name)
         # Loops, and Double loop, up to bar 16; a loop from before the signature was changed doesn't have to be whole bars.
         A = [36, 1.0, .25, 90.0, False]
         for meter, start, end, why in (((3, 4), 3, 9, None), ((3, 4), 45, 48, None), ((3, 4), 0, 51, "long"), ((3, 4), 0, 4, None), ((3, 4), 3, 7.25, None), ((3, 4), 0, .5, None), ((5, 4), 5, 13, None), ((4, 4), 0, 64, None), ((4, 4), 4, 5.5, None), ((3, 4), 4, 9, "bars"), ((3, 4), 0, 4.1, "bars"), ((5, 4), 75, 80, None), ((7, 8), 3.5, 10.5, None), ((11, 8), 0, 88, None), ((3, 0), 0, 3, "unknown"), ((3, 5), 0, 3, "unknown")):
@@ -285,7 +310,11 @@ class T(unittest.TestCase):
             changed()
             if not was: return track, 6, [[36, 1.0, .25, 90.0, False]]                      # still the last clip that was edited
             return read() if m.t > was[0] + .03 else (track, slot, [[50, 3.0, .25, 90.0, False]])   # and one that was in this slot before
-        m.info = e.steps.read = changed; e.notes = seen
+        do = m.packet
+        def packet(*b):
+            if b[1] == 0xB0 and b[2] in (62, 63) and not was: return m.sent.append(b[1:])     # no clip, no pages
+            do(*b)
+        m.info = e.steps.read = changed; e.notes = seen; m.packet = packet
         e.steps.tracks = SimpleNamespace(empty=[slot if t == track else None for t in range(4)], next=[None if playing is None else -1] * 4)
         return m, e
 
@@ -305,6 +334,12 @@ class T(unittest.TestCase):
         for meter, t in (((3, 4), 2.75), ((5, 4), 4.5), ((7, 8), 3.25)):
             m, e = self.vacant(*self.move([], meter=meter), 0, 1); self.assertIsNone(e.apply(0, 1, [[None, [36, t, .25, 100.0]]])); self.check(m, [[36, t, .25, 100.0]])
             m, e = self.vacant(*self.move([], meter=meter), 0, 1); self.assertEqual((e.apply(0, 1, [[None, [36, t + .5, .25, 100.0]]]), m.sent), ("end", []))
+        for rate in Steps.GRIDS:                                                                # also on a page the arrows can't reach yet
+            for t in (0, 1, 3, 4 - 1 / rate):
+                for more in ([], [[41, 2.5, 1 / rate, 70.0]]):
+                    want = [[39, t, 1 / rate, 100.0], *more]
+                    m, e = self.vacant(*self.move([], rate=rate), 0, 1); self.assertIsNone(e.apply(0, 1, [[None, n] for n in want])); self.check(m, want); self.assertEqual((m.start, m.end), (0, 4))
+                    m, e = self.vacant(*self.keys([], rate=rate), 3, 0); self.assertIsNone(e.apply(3, 0, [[None, n] for n in want])); self.check_keys(m, want)
         chord = [[60, 1.0, .25, 100.0], [63, 1.0, .25, 100.0], [67, 1.0, .25, 100.0]]
         m, e = self.vacant(*self.keys([]), 3, 0); self.assertIsNone(e.apply(3, 0, [[None, n] for n in chord])); self.check_keys(m, chord)
 
@@ -326,7 +361,7 @@ class T(unittest.TestCase):
     def test_undouble_puts_back_what_it_should_not_undo(self):
         m, e = self.move([[36, 1.0, .25, 90.0, False]])
         redone = []
-        e.steps.press(0, 1, [[40, 5]]); m.sent.clear()
+        e.steps.press(0, 1, [[40, 1.25]]); m.sent.clear()
         e.steps.shifted = lambda press: redone.append(1)
         self.assertEqual(e.steps.undouble(0, 1, 4), "failed"); self.assertEqual(len(redone), 1)
 
@@ -380,8 +415,9 @@ class T(unittest.TestCase):
         self.assertEqual(len(got), len(want), (got, want))
         for a, b in zip(got, want):
             self.assertEqual(a[0], b[0])
-            for i, tol in ((1, .0013), (2, .0127), (3, .51)):
-                short = i == 2 and b[1] + b[2] > m.end - .02 and -.0265 < a[2] - b[2] <= 0   # up to a click short, never over the end
+            nudge = struct.unpack_from("<f", m.info(), 288)[0] / 100
+            for i, tol in ((1, max(.0013, nudge * .52)), (2, .0127), (3, .51)):
+                short = i == 2 and b[1] + b[2] > m.end - .02 and -.0265 < a[2] - b[2] <= 1e-9   # up to a click short, never over the end
                 self.assertTrue(short or abs(a[i] - b[i]) < tol, (a, b))
         self.assertIsNone(m.held); self.assertFalse(m.shift); self.assertEqual(m.master, 0)
 
@@ -418,55 +454,118 @@ class T(unittest.TestCase):
         self.assertEqual(e.apply(0, 1, [[[36, 1.0, .1, 90], [36, 1.0, .1, 40]]]), "clip")
         self.assertIsNone(m.held); self.assertFalse(m.shift)
 
-    def shape(self, rnd):
-        """A time signature, and how many steps a loop in it has. Not always whole bars."""
-        meter = rnd.choice(((4, 4), (4, 4), (3, 4), (7, 8), (5, 4), (11, 8))); size = 16 * meter[0] // meter[1]
-        return meter, size, rnd.choice((size, 2 * size, 2 * size, size + rnd.randrange(4, 16)))
+    def shape(self, rnd, rate=4):
+        """A time signature, a bar's length in beats, and that of a loop in it. Not always whole bars, nor whole triplet steps."""
+        meter = rnd.choice([m for m in ((4, 4), (4, 4), (3, 4), (7, 8), (5, 4), (11, 8)) if not rate * 4 * m[0] % m[1]]); long = 4 * meter[0] / meter[1]
+        return meter, long, rnd.choice((long, 2 * long, 2 * long, long + rnd.randrange(4, 16) / 4))
 
-    def later(self, rnd, notes, want, ops, steps, size):
+    def later(self, rnd, notes, want, ops, size, long, rate=4):
         """The same clip and edits, in a loop that may start later, with notes around it that must stay."""
-        off = rnd.choice((0, 0, size, 2 * size, rnd.randrange(4, 2 * size))) / 4; to = lambda n: n and [n[0], round(n[1] + off, 6), *n[2:]]
-        around = [[36, off + steps / 4 + .5, .1, 90.0, False], [39, off + steps / 4 + 1.0, .3, 90.0, False]]
+        unit = {3: 1, 6: .5}.get(rate, .25)                                              # on a 1/16 and on a step
+        off = rnd.choice((0, 0, long, 2 * long, rnd.randrange(round(1 / unit), round(2 * long / unit)) * unit)); to = lambda n: n and [n[0], round(n[1] + off, 11), *n[2:]]
+        around = [[36, off + size + .5, .1, 90.0, False], [39, off + size + 1.0, .3, 90.0, False]]
         if off: around += [[37, off - 2.6e-7, .02, 80.0, False], [38, off - 1.0, .5, 70.0, False], [39, off - .25, .1, 70.0, False]]
-        around = [n for n in around if n[1] > off or not any(o[0] == n[0] and o[1] < .03 for o in [*notes, *want])]
+        around = [n for n in around if n[1] > off or not any(o[0] == n[0] and o[1] < 1 / rate for o in [*notes, *want])]   # made on step 1, a hit cuts that one short
         return [*map(to, notes), *map(list, around)], [*map(to, want), *map(list, around)], [[to(a), to(b)] for a, b in ops], off
 
-    def test_edit_random(self):
-        rnd = random.Random(7); count = 0
-        for _ in range(3000):
-            (meter, size, steps), cells = self.shape(rnd), {}
+    def edit_random(self, rate, rounds, seed=7, busy=0):
+        rnd, count, u = random.Random(seed), 0, 1 / rate
+        for _ in range(rounds):
+            (meter, long, size), cells = self.shape(rnd, rate), {}
             for _ in range(rnd.randint(1, 14)):
-                p, k = rnd.randint(36, 39), rnd.randrange(steps)
-                cells[p, k] = [p, round(k * .25 + rnd.choice((0, 0, rnd.randrange(90) * .0025)), 6), .1, rnd.uniform(5, 127), False]
+                p, k = rnd.randint(36, 39), rnd.randrange(math.ceil(size * rate - 1e-6))
+                t = round(k * u + rnd.choice((0, 0, rnd.randrange(90) * u / 100)), 11)
+                if t < size - .1 * u: cells[p, k] = [p, t, .1, rnd.uniform(5, 127), False]
             notes = list(cells.values())
             for n in notes:
-                room = min([o[1] for o in notes if o[0] == n[0] and o[1] > n[1]] + [steps / 4]) - n[1]
-                n[2] = max(.025, min(room, rnd.choice((.1, .25, .6))))
+                room = min([o[1] for o in notes if o[0] == n[0] and o[1] > n[1]] + [size]) - n[1]
+                n[2] = max(.1 * u, min(room, rnd.choice((.1, .25, .6))))
             want, ops = [list(n) for n in notes], []
-            for n in rnd.sample(notes, rnd.randint(1, len(notes))):
+            for n in rnd.sample(notes, rnd.randint(1, len(notes))) if notes else ():
                 w = next(x for x in want if x == n); kind = rnd.choice(("cut", "vel", "move", "pad", "len", "add"))
                 if kind == "cut": want.remove(w); ops.append([n[:4], None]); continue
                 new = list(w)
                 if kind == "vel": new[3] = rnd.uniform(1, 127)
                 elif kind == "len": new[2] = rnd.choice((.05, .25, 1.0))
                 elif kind == "pad": new[0] = rnd.randint(36, 39)
-                else: new[1] = rnd.randrange(steps * 10) * .025
-                cell = lambda x: (x[0], int(x[1] / .25 + 1e-5)); rest = [x for x in want if x is not w or kind == "add"]
-                if any(cell(x) == cell(new) or x[0] == new[0] and (x[1] < new[1] < x[1] + x[2] + 1e-6 or new[1] < x[1] < new[1] + new[2] + 1e-6) for x in rest) or new[1] + new[2] > steps / 4 or new == w: continue
+                else: new[1] = round(rnd.randrange(int(size * rate * 10)) * u / 10, 11)
+                cell = lambda x: (x[0], int(x[1] * rate + 1e-5)); rest = [x for x in want if x is not w or kind == "add"]
+                if any(cell(x) == cell(new) or x[0] == new[0] and (x[1] < new[1] < x[1] + x[2] + 1e-6 or new[1] < x[1] < new[1] + new[2] + 1e-6) for x in rest) or new[1] + new[2] > size or new == w: continue
                 ops.append([None if kind == "add" else n[:4], new[:4]])
                 if kind != "add": want.remove(w)
                 want.append(new)
             if not ops: continue
-            notes, want, ops, off = self.later(rnd, notes, want, ops, steps, size)
-            m, e = self.move(notes, steps / size, page=rnd.randrange(4), kit=rnd.random() < .3, start=off * 4 / size, meter=meter); why = e.apply(0, 1, ops)
+            notes, want, ops, off = self.later(rnd, notes, want, ops, size, long, rate)
+            m, e = self.move(notes, size / long, page=rnd.randrange(4), kit=rnd.random() < .3, start=off / long, meter=meter, rate=rate, busy=busy); why = e.apply(0, 1, ops); m.nap(.5)
             if why == "crowded": continue                                                # a passing clash: refused, not wrong
-            self.assertIsNone(why, (meter, off, steps, notes, ops)); self.check(m, want); self.assertEqual((m.start, m.end), (off, off + steps / 4)); count += 1
-        self.assertGreater(count, 2000)
+            self.assertIsNone(why, (rate, meter, off, size, notes, ops)); self.check(m, want); self.assertEqual((m.start, m.end), (off, off + size)); count += 1
+        return count
 
-    def keys(self, notes=(), octave=2, bars=1, page=0, guess=2, root=3, scale="Minor", chromatic=False, slot=0, start=0, meter=(4, 4)):
+    def test_edit_random(self):
+        self.assertGreater(self.edit_random(4, 3000), 2000)
+
+    def test_edit_random_on_other_grids(self):
+        for rate in (3, 6, 8, 12, 16): self.assertGreater(self.edit_random(rate, 600), 400)
+
+    def test_busy_move(self):
+        """A hit near the end, nudged while Move was behind, went past the end, was split, and the piece at the start was taken for it."""
+        for i in range(40):
+            m, e = self.move([[38, 7.6 - i / 400, .4, 62.4, False], [38, .5, .3, 100.0, False]], bars=2, busy=.1); a, to = m.read()[2][-1][:4], [38, 7.62, .375, 62.4]
+            self.assertIsNone(e.apply(0, 1, [[a, to]])); m.nap(.5); self.check(m, [[38, .5, .3, 100.0], to])
+        for rate in Steps.GRIDS: self.assertGreater(self.edit_random(rate, 200, 5, .1), 150); self.assertLess(self.keys_random(rate, 100, .1), 10)
+
+    def test_grids(self):
+        """As measured on the Move: what a button stands for, and what the page is called."""
+        for rate, button, page, t, name in ((3, 14, 0, 11 / 3, "Bar 1"), (3, 0, 1, 4, "Bar 2"), (3, 5, 0, 4 / 3, "Bar 1"), (4, 15, 1, 7.75, "Bar 2"), (6, 13, 0, 5 / 3, "Bar 1 Page 1"), (6, 0, 1, 2, "Bar 1 Page 2"), (6, 4, 2, 4.5, "Bar 2 Page 1"),
+                (8, 15, 1, 3.875, "Bar 1 Page 2"), (8, 5, 2, 4.625, "Bar 2 Page 1"), (12, 6, 3, 3 + 5 / 12, "Bar 1 Page 4"), (12, 0, 4, 4, "Bar 2 Page 1"), (16, 5, 0, .3125, "Bar 1 Page 1"), (16, 15, 7, 7.9375, "Bar 2 Page 4")):
+            for at in range(0, 32, 5):
+                m, s = self.fake(bars=2, page=at, rate=rate); self.assertEqual(s.place(s.cell(t)), (page, button))
+                self.assertIsNone(s.press(0, 1, [[36, t]])); self.assertEqual((m.notes, m.end), ([[36, t, 1 / rate, 100.0, False]], 8)); self.assertEqual(self.bar_name(m.bar, -(-4 * rate // (16 if rate % 3 else 12))), name)
+                self.assertLess(sum(x[0] == 0xB0 and x[2] > 0 for x in m.sent), abs(min(at, m.bar + 40) - page) + 3)       # straight there, not by way of bar 1
+                same = [c for c in range(8 * rate) if s.place(c)[0] == page]; self.assertTrue(all(list(s.beside(c)) == same for c in same))
+                self.assertIsNone(s.press(0, 1, [[36, t]])); self.assertEqual(m.notes, [])
+
+    def test_grids_refuse(self):
+        for kw in (dict(rate=3, meter=(7, 8)), dict(rate=4, step=.5), dict(rate=6, step=1 / 5), dict(rate=8, step=1e-9)):      # 1/8T doesn't divide a bar of 7/8
+            m, s = self.fake(**kw); self.assertEqual((s.problem(0, 1), s.press(0, 1, [[36, 0]]), m.sent), ("grid", "grid", []))
+        m, s = self.fake(rate=6); b = bytearray(m.info()); b[292] = 0; m.info = s.read = lambda: bytes(b); self.assertEqual(s.problem(0, 1), "grid")        # triplets, or not?
+        for rate, t in ((4, .125), (3, .25), (8, 1 / 3)):                                  # the page had another grid in mind
+            m, s = self.fake(rate=rate); self.assertEqual((s.press(0, 1, [[36, t]]), m.sent), ("regrid", []))
+        for made in (self.move, self.keys):                                              # changed by hand, before and during a job
+            m, e = made([[39, 1.0, .25, 100.0, False]], rate=8); at, info = m.read()[:2], m.info; fine = made([], rate=4)[0].info()[288:293]
+            self.assertIsNone(e.steps.problem(*at)); self.assertEqual(e.steps.rate, 8); e.steps.read = lambda: info()[:288] + fine + info()[293:]
+            self.assertEqual((e.steps.problem(*at), e.apply(*at, [[[39, 1.0, .25, 100.0], None]]), m.sent), ("regrid", "regrid", []))
+
+    def test_two_hits_in_a_sixteenth(self):
+        A, B = [36, 1.0, .125, 100.0], [36, 1.125, .125, 60.0]
+        m, e = self.move([], rate=8); self.assertIsNone(e.apply(0, 1, [[None, A], [None, B]])); self.check(m, [A, B]); self.assertIsNone(e.apply(0, 1, [[A, None]])); self.check(m, [B])
+        m, e = self.move([], rate=4); self.assertEqual((e.apply(0, 1, [[None, A], [None, B]]), len(m.notes)), ("crowded", 1))
+
+    def test_loop_that_ends_within_a_step(self):
+        """1/8T steps go 7.667 to 8. The loop ends at 7.75, as the wheel always trims by 1/16s."""
+        for made, p in ((self.move, 38), (self.keys, 39)):
+            for want in ([p, 23 / 3, 1 / 3, 100.0], [p, 23 / 3, .05, 70.0], [p, 7.7, .05, 100.0]):
+                m, e = made([], bars=31 / 16, rate=3); at = m.read()[:2]; self.assertIsNone(e.apply(*at, [[None, want]]))
+                (self.check if made == self.move else self.check_keys)(m, [[*want[:2], min(want[2], 7.75 - want[1]), want[3]]]); self.assertEqual(m.end, 7.75)
+            for end, bars in ((7.75, 31 / 16), (6.5, 6.5 / 4)):
+                m, e = made([], bars=bars, rate=3); at = m.read()[:2]
+                for to in (end - .25, end - 1.75, end + .5, end): self.assertIsNone(e.steps.region(*at, 0, to) if made == self.move else None)
+            left = [[p, 7.8, .1, 90.0, False], [p, 7.7, .05, 90.0, False]]                 # one step, with a note in the loop and one left behind it
+            if made == self.move: m, e = made(left, bars=31 / 16, rate=3); self.assertEqual((e.double(*m.read()[:2]), m.sent, len(m.notes)), ("crowded", [], 2))
+
+    def test_playhead_light(self):
+        """A clip that started 1.5 beats after beat 0: its lights tell. It lights button 0, 1, 2, 4 with triplets."""
+        for rate in Steps.GRIDS:
+            m, _ = self.fake(bars=2, rate=rate); k, b, beat = Tracks(), m.info(), 9.0; k.now = [1, None, None, None]
+            while beat < 40:
+                pos = (beat - k.LAG - 1.5) % 8; i = int(pos * rate + 1e-9); row = 16 if rate % 3 else 12
+                k.follow(b, beat, [126 if i < row and x == (i if rate % 3 else i + i // 3) else 0 for x in range(16)], i < row); beat += .02
+            self.assertLess(abs((k.since[0] - 1.5 + 4) % 8 - 4), .06, (rate, k.since)); self.assertAlmostEqual(k.grid % 1, k.since[0] % 1)
+
+    def keys(self, notes=(), octave=2, bars=1, page=0, guess=2, root=3, scale="Minor", chromatic=False, slot=0, start=0, meter=(4, 4), rate=4, busy=0):
         """A stand-in for a melodic track, with the behaviour measured on the device (2.1.0, Schwung 1.12.0)."""
         steps = SCALE = dict(Keys.SCALES, Odd=(0, 1, 4, 6, 7, 9, 10))[scale]
-        size = 16 * meter[0] // meter[1]; long = size / 4; per = -(-size // 16)
+        long = 4 * meter[0] / meter[1]; size = round(long * rate); row = 16 if rate % 3 else 12; per = -(-size // row)
         class Move:
             def __init__(m):
                 m.t, m.src, m.start, m.end, m.bar, m.words = 0.0, [list(n) for n in notes], round(start * long, 6), round((start + bars) * long, 6), page, (1, "Synth")
@@ -475,20 +574,20 @@ class T(unittest.TestCase):
             def nap(m, s): m.t += s
             def info(m):
                 b = bytearray(952); b[:7] = b"MOVEINF"; struct.pack_into("<I", b, 20, 2); b[28] = 1; b[33] = root
-                b[34] = 3; b[36:38] = bytes(meter); b[52:52 + len(scale)] = scale.encode(); struct.pack_into("<f", b, 288, .25)
+                b[34] = 3; b[36:38] = bytes(meter); b[52:52 + len(scale)] = scale.encode(); struct.pack_into("<fB", b, 288, 1 / rate, rate % 3 == 0)
                 struct.pack_into("Bbbb", b, 296 + 3 * 164, 1, slot, 1, 0)
                 struct.pack_into("<BBhffff", b, 296 + 3 * 164 + 4 + slot * 20, 1, 1, 0, m.start, m.end, m.start, m.end)
                 return bytes(b)
             # Notes in the hand don't change the others until the step is let go.
             def view(m):
                 out, hand = [list(n) for n in m.src], m.held or []
-                mine = [o for o, n in zip(out, m.src) if any(n is h for h in hand)]
-                for h in mine:
+                mine = [(o, n) for o, n in zip(out, m.src) if any(n is h for h in hand)]
+                for h, was in mine:
                     for o in out:
                         if o is not h and o[0] == h[0]:
                             if o[1] < h[1] < o[1] + o[2] - 1e-9: o[2] = h[1] - o[1]
                             elif h[1] < o[1] < h[1] + h[2] - 1e-9: h[2] = o[1] - h[1]
-                    if h[1] + h[2] > m.end + 1e-6:                                         # split at the clip's end
+                    if h[1] + h[2] > m.end + 1e-6 and id(was) not in m.out:                # split at the clip's end, unless it was past it already
                         out.append([h[0], m.start - 2.6e-7, h[1] + h[2] - m.end, h[3], False]); h[2] = m.end - h[1]
                 return out
             def read(m): return 3, slot, sorted(m.view(), key=lambda n: (n[1], n[0]))
@@ -511,19 +610,19 @@ class T(unittest.TestCase):
                     old = [n for n in mine if n[0] == p]
                     if old: m.src = [n for n in m.src if n is not old[0]]; m.held = [n for n in mine if n is not old[0]]
                     else:
-                        n = [p, min(n[1] for n in mine), max(n[2] for n in mine), sum(n[3] for n in mine) / len(mine), False] if mine else [p, m.cellno * .25, .25, 100.0, False]
-                        m.src.append(n); mine.append(n)
+                        n = [p, min(n[1] for n in mine), max(n[2] for n in mine), sum(n[3] for n in mine) / len(mine), False] if mine else [p, m.cellno / rate, 1 / rate, 100.0, False]
+                        m.src.append(n); mine.append(n); m.out.add(id(n))
                     m.used = True
                 elif st == 0x80 and 68 <= d1 < 100: pass
                 elif st == 0x90 and 16 <= d1 < 32:
                     assert mine is None
-                    in_bar = m.bar % per * 16 + d1 - 16; assert in_bar < size
-                    m.cellno, m.since, m.used = m.bar // per * size + in_bar, m.t, False; assert m.start - 1e-9 <= m.cellno * .25 < m.end
-                    m.held = [n for n in m.src if m.cellno * .25 <= n[1] < m.cellno * .25 + .25]; m.fresh = not m.held
+                    in_bar = m.bar % per * row + self.button(d1 - 16, rate); assert in_bar < size
+                    m.cellno, m.since, m.used, m.debt = m.bar // per * size + in_bar, m.t, False, {}; assert m.start - 1e-9 <= m.cellno / rate < m.end - 1e-9
+                    m.held = [n for n in m.src if m.cellno / rate - 1e-9 <= n[1] < (m.cellno + 1) / rate - 1e-9]; m.fresh = not m.held; m.out = {id(n) for n in m.held if n[1] + n[2] > m.end + 1e-6}
                 elif st == 0x80 and 16 <= d1 < 32:
                     if not m.used and m.t - m.since < .5:
                         if mine: m.src = [n for n in m.src if not any(n is h for h in mine)]
-                        else: m.src += [[p, m.cellno * .25, .25, 100.0, False] for p in m.chord]     # what was played last
+                        else: m.src += [[p, m.cellno / rate, 1 / rate, 100.0, False] for p in m.chord]     # what was played last
                     m.src = m.view() if m.held else m.src; m.held = None; m.say("Synth")
                 elif st == 0xB0 and d1 == 49: m.shifted = d2 > 0
                 elif st == 0xB0 and d1 in (54, 55) and d2:
@@ -535,26 +634,26 @@ class T(unittest.TestCase):
                 elif st == 0xB0 and d1 in (62, 63) and d2:
                     s = 1 if d1 == 63 else -1
                     if not mine: m.bar = max(0, m.bar + s); m.say(self.bar_name(m.bar, per)); return
-                    for n in mine: n[1] = round(n[1] + s * (.0025 if m.shifted else .025), 6); assert m.start <= n[1] < m.end
+                    for n in mine: n[1] = round(n[1] + s * (.01 if m.shifted else .1) / rate, 11); assert m.start - 1e-9 <= n[1] < m.end
                     m.used = True; m.say("Notes nudged")
                 elif st == 0xB0 and d1 in (14, 79):
                     v = d2 if d2 < 64 else d2 - 128
                     if not mine: m.master += v; return
                     if d1 == 14 and not m.lcd: return m.say("Note Length: x")            # the first click only shows it
                     for n in mine:
-                        if d1 == 14: n[2] = max(.025, round(n[2] + v * .025, 6))
+                        if d1 == 14: n[2] = self.wheel(m.debt, n, v, rate)
                         else: n[3] = max(1.0, min(127.0, n[3] + v * 105 / 109))
                     m.used = True
-        m = Move()
+        m = Move(); self.slow(m, busy)
         e = Keys(Steps(m, m.nap, m.info, m, lambda: m.t), m.read, octave=lambda track: guess)
         return m, e
 
     def check_keys(self, m, want):
-        got, want = m.read()[2], sorted((list(n[:4]) for n in want), key=lambda n: (n[1], n[0]))
-        got = sorted(got, key=lambda n: (round(n[1] / .003), n[0])); want.sort(key=lambda n: (round(n[1] / .003), n[0]))
-        self.assertEqual([n[0] for n in got], [n[0] for n in want], (got, want))
-        for g, w in zip(got, want):
-            self.assertLess(abs(g[1] - w[1]), .004, (g, w)); self.assertTrue(-.0251 - .0026 < g[2] - w[2] <= 0 if m.end - w[1] - w[2] < .02 else abs(g[2] - w[2]) < .02, (g, w)); self.assertLess(abs(g[3] - w[3]), 1.1, (g, w))
+        got, nudge = m.read()[2], struct.unpack_from("<f", m.info(), 288)[0] / 100
+        self.assertEqual(sorted(n[0] for n in got), sorted(n[0] for n in want), (got, want))
+        for w in want:
+            g = min((n for n in got if n[0] == w[0]), key=lambda n: abs(n[1] - w[1])); got.remove(g)
+            self.assertLess(abs(g[1] - w[1]), max(.0014, nudge * .52), (g, w)); self.assertLess(abs(g[2] - w[2]), .0277 if m.end - w[1] - w[2] < .02 else .02, (g, w)); self.assertTrue(g[1] + g[2] < m.end + 2e-6 or g[1] > m.end - 1e-9 or g[1] < m.start, (g, w)); self.assertLess(abs(g[3] - w[3]), 1.1, (g, w))
         self.assertIsNone(m.held); self.assertFalse(m.shifted); self.assertEqual(m.master, 0)
 
     def test_keys(self):
@@ -609,32 +708,32 @@ class T(unittest.TestCase):
 
     seed = 5
 
-    def test_keys_random(self):
-        rnd, refused = random.Random(self.seed), 0
-        for _ in range(1500):
-            notes, (meter, size, steps) = [], self.shape(rnd)
+    def keys_random(self, rate, rounds, busy=0):
+        rnd, refused, u = random.Random(self.seed), 0, 1 / rate; cell = lambda t: int(t * rate + 1e-6)
+        for _ in range(rounds):
+            notes, (meter, long, size) = [], self.shape(rnd, rate)
             def free(p, t, d): return not any(n[0] == p and n[1] < t + d + .01 and t < n[1] + n[2] + .01 for n in notes)
             def new():
                 for _ in range(50):
-                    c = rnd.randrange(steps); t = c * .25 + rnd.choice((0, 0, 0, round(rnd.randrange(1, 90) * .0025, 4)))
-                    p, d = rnd.choice((27, 34, 39, 42, 44, 46, 51, 40, 60, 80)), rnd.randrange(2, 40) * .025
-                    d = min(d, steps / 4 - t)
-                    if d >= .05 and free(p, t, d) and not any(n[0] == p and int(n[1] / .25) == c for n in notes):
-                        return [p, t, round(d, 4), rnd.choice((100.0, 100.0, float(rnd.randrange(5, 127)))), False]
+                    c = rnd.randrange(math.ceil(size * rate - 1e-6)); t = round(c * u + rnd.choice((0, 0, 0, rnd.randrange(1, 90) * u / 100)), 11)
+                    p, d = rnd.choice((27, 34, 39, 42, 44, 46, 51, 40, 60, 80)), rnd.choice((rnd.randrange(2, 40) * .025, u))
+                    d = min(d, size - t)
+                    if d >= .05 and free(p, t, d) and not any(n[0] == p and cell(n[1]) == c for n in notes):
+                        return [p, t, d, rnd.choice((100.0, 100.0, float(rnd.randrange(5, 127)))), False]
             for _ in range(rnd.randrange(1, 9)):
                 n = new()
                 if n: notes.append(n)
                 if n and rnd.random() < .4:                                                # a chord
                     q = n[0] + rnd.choice((3, 7))
-                    if free(q, n[1], n[2]) and not any(x[0] == q and int(x[1] / .25) == int(n[1] / .25) for x in notes): notes.append([q, *n[1:]])
+                    if free(q, n[1], n[2]) and not any(x[0] == q and cell(x[1]) == cell(n[1]) for x in notes): notes.append([q, *n[1:]])
             start, ops = [list(n) for n in notes], []
             if start and rnd.random() < .4:                                                # a whole step, moved together
-                c = int(rnd.choice(start)[1] / .25); group = [n for n in notes if int(n[1] / .25) == c]
-                rest = [n for n in notes if int(n[1] / .25) != c]; notes[:] = rest
-                dt, dp = rnd.choice((0, .25, -.25, .5, .05)), rnd.choice((0, 0, 1, -2, 12))
-                to = [[n[0] + dp, round(n[1] + dt, 4), *n[2:]] for n in group]
-                if all(b[1] >= 0 and b[1] + b[2] <= steps / 4 and free(b[0], b[1], b[2]) and not any(x[0] == b[0] and int(x[1] / .25) == int(b[1] / .25) for x in rest) for b in to) \
-                        and len({(b[0], int(b[1] / .25)) for b in to}) == len(to):
+                c = cell(rnd.choice(start)[1]); group = [n for n in notes if cell(n[1]) == c]
+                rest = [n for n in notes if cell(n[1]) != c]; notes[:] = rest
+                dt, dp = rnd.choice((0, u, -u, 2 * u, .2 * u)), rnd.choice((0, 0, 1, -2, 12))
+                to = [[n[0] + dp, round(n[1] + dt, 11), *n[2:]] for n in group]
+                if all(b[1] >= 0 and b[1] + b[2] <= size and free(b[0], b[1], b[2]) and not any(x[0] == b[0] and cell(x[1]) == cell(b[1]) for x in rest) for b in to) \
+                        and len({(b[0], cell(b[1])) for b in to}) == len(to):
                     ops += [[n[:4], b[:4]] for n, b in zip(group, to) if n != b]; moved = {id(n) for n in group}; notes += to
                 else: notes += group; moved = set()
             else: moved = set()
@@ -647,16 +746,22 @@ class T(unittest.TestCase):
                 b = new()
                 if b: notes.append(b); ops.append([None, b[:4]])
             if not ops: continue
-            start, notes, ops, off = self.later(rnd, start, notes, ops, steps, size)
-            m, e = self.keys(start, bars=steps / size, page=rnd.randrange(4), guess=rnd.choice((2, 1, 5)), start=off * 4 / size, meter=meter)
-            why = e.apply(3, 0, ops)
+            start, notes, ops, off = self.later(rnd, start, notes, ops, size, long, rate)
+            m, e = self.keys(start, bars=size / long, page=rnd.randrange(4), guess=rnd.choice((2, 1, 5)), start=off / long, meter=meter, rate=rate, busy=busy)
+            why = e.apply(3, 0, ops); m.nap(.5)
             if why:
                 refused += 1
-                self.assertIn(why, ("crowded",), (start, ops))
-                self.assertEqual(m.sent, [], (start, ops))
+                self.assertIn(why, ("crowded",), (rate, meter, off, size, start, ops))
+                self.assertEqual(m.sent, [], (rate, start, ops))
             else:
-                self.check_keys(m, notes); self.assertEqual((m.start, m.end), (off, off + steps / 4))
-        self.assertLess(refused, 60)
+                self.check_keys(m, notes); self.assertEqual((m.start, m.end), (off, off + size))
+        return refused
+
+    def test_keys_random(self):
+        self.assertLess(self.keys_random(4, 1500), 60)
+
+    def test_keys_random_on_other_grids(self):
+        for rate in (3, 6, 8, 12, 16): self.assertLess(self.keys_random(rate, 400), 30)
 
     def test_link(self):
         import os, tempfile

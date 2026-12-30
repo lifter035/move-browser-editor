@@ -259,7 +259,7 @@ class Live:
                 msg["ops"] = p["ops"]
             else:
                 if not 0 < len(p["hits"]) <= 256 or any(
-                        len(h) != 2 or h[0] not in range(36, 52) or h[1] not in range(4 * LONGEST) for h in p["hits"]):
+                        len(h) != 2 or h[0] not in range(36, 52) or not 0 <= song._num(h[1], "step") < LONGEST for h in p["hits"]):
                     raise song.EditError("Invalid steps")
                 msg["hits"] = p["hits"]
             msg = {"press": msg}

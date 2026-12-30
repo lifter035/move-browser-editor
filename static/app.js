@@ -308,7 +308,7 @@ function put(at, c) { // a clip as it was before, which for a slot that is empty
 }
 const clip = () => cur && clipAt(cur);
 const title = () => { const { upper, lower } = set.timeSignature; $('name').textContent = set.name; $('info').textContent = `${+set.tempo.toFixed(2)} BPM · ${upper}/${lower} · ${NAMES[set.rootNote] ?? ''} ${set.scale ?? ''}`; };
-const step = () => +$('grid').value;
+const step = () => +$('grid').value, rate = () => tp.grid || 4; // the grid drawn here; the Move's, in steps per beat
 const bar = () => set.timeSignature.upper * 4 / set.timeSignature.lower;
 const barAt = t => Math.floor(t / bar() + EPS) * bar(); // the grid starts anew in every bar
 const snap = (t, round = Math.round) => { const b = barAt(t); return b + Math.min(round((t - b) / step()) * step(), bar()); };
@@ -458,7 +458,8 @@ function connect() {
   liveClip = lastClip = null; // from an earlier connection: may be out of date
   es = new EventSource(`/api/live?v=${VERSION}&c=${CLIENT}`);
   es.onmessage = e => {
-    const had = tp.link; tp = JSON.parse(e.data); tpAt = performance.now();
+    const had = tp.link, grid = tp.grid; tp = JSON.parse(e.data); tpAt = performance.now();
+    if (tp.grid && tp.grid !== grid && set?.open) sameGrid();
     if (tp.clip) liveClip = lastClip = tp.clip;
     for (const [id, done] of waits) if (tp.error || (tp.done?.id >= id && tp.done.id <= pressId)) { waits.delete(id); done(tp.error ? 'off' : tp.done.refused?.[id] || ''); }
     if (!tp.error) { meter(); applyLive(); dropDeleted(); followSet(); }
@@ -472,9 +473,11 @@ function connect() {
     }
     if (stepping && tp.done?.problem && tp.done.id === pressId && failed !== pressId && !busy) {
       failed = pressId; undo = undo.filter(u => u.press !== pressId);
-      const why = `Not everything reached the Move (${(BLOCKED[tp.done.problem] || BLOCKED.failed)()}). This is its current version.`;
+      const reason = (BLOCKED[tp.done.problem] || BLOCKED.failed)(), why = `Not everything reached the Move (${reason}). This is its current version.`;
+      const [t, s] = pressAt.split(',').map(Number);
       // With the module, carry on from what the Move has now. Without it, wait for the Move to save.
-      if (tp.link && lastClip?.set === set.id && [lastClip.track, lastClip.slot].join() === pressAt) { resync = 'lost'; goTo = null; liveClip = lastClip; applyLive(); banner(why, true); }
+      if (tp.filled?.[t] && !tp.filled[t].includes(s)) { gone([[t, s]]); banner(`The clip wasn’t made (${reason}).`, true); }
+      else if (tp.link && lastClip?.set === set.id && [lastClip.track, lastClip.slot].join() === pressAt) { resync = 'lost'; goTo = null; liveClip = lastClip; applyLive(); banner(why, true); }
       else run(() => stopSteps(why));
     }
     transport();
@@ -537,6 +540,7 @@ requestAnimationFrame(head);
 // ---- live editing: each edit becomes button presses on the Move, so it lands in the open set at once.
 // It is always on where it can work; `auto` is off while there is no connection.
 const CALM = matchMedia('(prefers-reduced-motion: reduce)');
+const sameGrid = () => { $('grid').value = String(1 / rate()); if (cur) draw(); }; // as on the Move
 let stepping = false, auto = true, starting = false, onMove = [], lastPress = 0, checking = false;
 let pressId = Math.floor(Math.random() * 1e9), pressAt = null, sending = Promise.resolve(), failed = 0, doneId = 0, doneAt = 0, resync = '';
 const pressing = () => !!es && touched.size > 0 && tp.done?.id !== pressId && performance.now() - lastPress < 60000; // the Move is still being worked on
@@ -545,16 +549,17 @@ const waits = new Map(); // what was asked of the Move's own controls -> who wan
 // Is the state of the Move known, and is it on this set? (or: on any set)
 const live = any => !!es && !tp.error && !!tp.now && (any === true || !!set?.open && !!tp.saved?.startsWith(set.id + ':'));
 const touched = new Map(); // "track,slot" -> the notes that clip should have once the Move has saved
-const S16 = .25, same = n => `${n.n}|${n.t.toFixed(4)}|${n.d.toFixed(4)}|${n.v.toFixed(2)}`;
+const S16 = .25 /* what loops are trimmed by, on every grid */, same = n => `${n.n}|${n.t.toFixed(4)}|${n.d.toFixed(4)}|${n.v.toFixed(2)}`;
 const keys = notes => (notes || []).map(same).sort().join(), copy = notes => notes.map(n => ({ ...n }));
 const BLOCKED = {
   track: () => live() && tp.now[cur[0]] !== cur[1] ? BLOCKED.clip() : 'The Move is on another track. Click this clip to go back to it', clip: () => clip()?.blank ? 'Click this empty slot again to make a clip in it' : live() && tp.next[cur[0]] === cur[1] ? 'This clip starts at the next bar' : 'This clip isn’t playing. Click it to launch it',
   leaving: () => live() && tp.next[cur[0]] >= 0 ? 'Another clip is about to start on this track. Click this one to keep it playing' : 'This clip is about to stop. Click it to keep it playing',
-  view: () => 'The Move shows something else. Click this clip to go back to its steps', loop: () => 'The Move is in Loop Mode. Click this clip to leave it', gone: () => 'that clip is no longer there', set: () => 'its place on the Move isn’t clear', bar: () => 'the Move didn’t confirm which bar it was showing', pad: () => 'the Move didn’t select the pad', grid: () => 'Set the step grid to 1/16 on the Move',
+  view: () => 'The Move shows something else. Click this clip to go back to its steps', loop: () => 'The Move is in Loop Mode. Click this clip to leave it', gone: () => 'that clip is no longer there', set: () => 'its place on the Move isn’t clear', bar: () => 'the Move didn’t confirm which bar it was showing', pad: () => 'the Move didn’t select the pad', grid: () => 'The Move’s step grid doesn’t fit this time signature. Choose another one there (Shift + step 3)',
+  regrid: () => 'the step grid was just changed on the Move',
   module: () => 'Close the Schwung module on the Move', shift: () => 'Release Shift on the Move', unknown: () => 'Can’t read the Move’s state', long: () => 'the clip can’t be longer than 16 bars', full: () => 'this track has no empty clip slot',
   link: () => 'Editor Link isn’t running on the Move', off: () => 'there is no live connection', changed: () => 'the clip had just changed on the Move', crowded: () => drum ? 'two hits on one pad would share a step' : 'there was no free step nearby to make the note in',
   pads: () => 'the pads’ lights couldn’t be read', range: () => 'a note would be out of range', end: () => 'a note would start too close to the end of the clip',
-  before: () => 'a note sits before the start of the loop', start: () => 'the loop doesn’t start on a 1/16 step', bars: () => 'the loop has to start on a bar line and end on a 1/16 step',
+  before: () => 'a note sits before the start of the loop', start: () => 'the loop doesn’t start on one of the Move’s steps', bars: () => 'the loop has to start on a bar line and end on a 1/16 step',
   early: () => 'a note sits just before the start of the clip, where the Move’s steps can’t reach it',
   pressure: () => (drum ? 'that hit' : 'that note') + ' has recorded pressure or bend, which would be lost', failed: () => 'the Move didn’t respond as expected',
 };
@@ -564,7 +569,7 @@ function canStep() {
   if (c?.blank) return tp.link ? '' : tp.link === undefined ? 'Connecting to the Move' : 'Making a clip here needs the Editor Link module, loaded in a Master FX slot of this set';
   if (!drum && !tp.link) return tp.link === undefined ? 'Connecting to the Move' : 'Melodic tracks need the Editor Link module, loaded in a Master FX slot of this set';
   if (!c || orig[cur[0]][cur[1]] === 'null') return 'Waiting for the Move to save this clip';
-  if (Math.abs(c.loopStart / S16 - Math.round(c.loopStart / S16)) > EPS) return 'Only clips whose loop starts on a 1/16 step can be edited live';
+  if (Math.abs(c.loopStart - Math.round(c.loopStart * rate()) / rate()) > EPS) return 'Only clips whose loop starts on one of the Move’s steps can be edited live';
   return isDirty(...cur) && !stepping ? 'This clip has unsaved edits from before the set was opened. Open another set on the Move to save them, or press Reload to drop them' : '';
 }
 const watchClip = () => api('/api/live', { watch: { track: cur[0], slot: cur[1] } });
@@ -587,7 +592,7 @@ async function startSteps() {
     }
     await watchClip();
     if (set.id !== id || cur !== at) return;
-    onMove = copy(clip().notes); $('grid').value = '0.25'; lastV = 100; undo = undo.filter(s => s.gone); redo = redo.filter(s => s.gone);
+    onMove = copy(clip().notes); sameGrid(); lastV = 100; undo = undo.filter(s => s.gone); redo = redo.filter(s => s.gone);
     stepping = true; if (/Trying again…$/.test($('banner').textContent)) notice();
   } catch (e) { lost(e.message, true); } finally {
     starting = false; if (set && cur) { buildRows(); changed(); }
@@ -716,7 +721,7 @@ function gone(list) {
 }
 // The Move's knobs turn in small steps, so what it ends up with can be a hair off what was drawn. Take over its values.
 // Up to the clip's end a length can be a whole click short: a note that reaches over it would be split there.
-const near = (drawn, there) => drawn.n === there.n && Math.abs(drawn.t - there.t) < .0014 && Math.abs(drawn.v - there.v) < .51
+const near = (drawn, there) => drawn.n === there.n && Math.abs(drawn.t - there.t) < Math.max(.0014, .0056 / rate()) && Math.abs(drawn.v - there.v) < .51
   && (Math.abs(drawn.d - there.d) < .0128 || drawn.d > there.d && drawn.d - there.d < .0265 && drawn.t + drawn.d > clip().loopEnd - .015);
 function settled(c, live, loopStart, loopEnd) {
   if (c.notes.length !== live.length || Math.abs(c.loopStart - loopStart) > EPS || Math.abs(c.loopEnd - loopEnd) > EPS) return false;
@@ -752,7 +757,8 @@ setInterval(async () => {
   } catch (e) { followed = v; banner(e.message, true); } finally { checking = false; }
 }, 500);
 
-const cellOf = n => Math.floor((n.t + 1e-9) / S16); // a step holds the hits that start in it, played early or late
+const cellOf = n => Math.floor((n.t + 1e-9) * rate()); // a step holds the hits that start in it, played early or late
+const finer = () => rate() < 16 ? '. A finer step grid on the Move (Shift + step 3) can make room for both' : '';
 function changes(before, now) {
   const a = new Set(before.map(same)), b = new Set(now.map(same));
   return { removed: before.filter(n => !b.has(same(n))), added: now.filter(n => !a.has(same(n))), kept: before.filter(n => b.has(same(n))) };
@@ -761,12 +767,12 @@ function changes(before, now) {
 function stepDiff(before, now) {
   const { removed, added, kept } = changes(before, now), hits = [], { loopStart: start, loopEnd: end } = clip();
   for (const n of [...removed, ...added]) {
-    const isNew = added.includes(n), k = cellOf(n);
-    if (n.n < 36 || n.n > 51 || k * S16 < start - EPS || k * S16 >= end - EPS) return null; // a press before the start would move the start
+    const isNew = added.includes(n), k = cellOf(n), at = k / rate();
+    if (n.n < 36 || n.n > 51 || at < start - EPS || at >= end - EPS) return null; // a press before the start would move the start
 
     if (kept.some(o => o.n === n.n && cellOf(o) === k)) return null;
-    if (isNew && (Math.abs(n.t - k * S16) > 1e-3 || Math.abs(n.d - S16) > 1e-3 || n.v !== 100)) return null;
-    hits.push([n.n, k]);
+    if (isNew && (Math.abs(n.t - at) > 1e-3 || Math.abs(n.d - 1 / rate()) > 1e-3 || n.v !== 100)) return null;
+    hits.push([n.n, at]);
   }
   return new Set(hits.map(String)).size === hits.length ? hits : null;
 }
@@ -789,7 +795,7 @@ function noteDiff(before, now) {
   const cell = n => n.n + '/' + cellOf(n), gone = new Set(ops.filter(([a, b]) => a && b?.n !== a.n).map(([a]) => a));
   if (removed.some(n => { const all = before.filter(o => cell(o) === cell(n)); return all.length > 1 && !all.every(o => gone.has(o)); }))
     return drum ? 'Two hits on one pad in the same step can’t be changed live, only deleted together' : 'The same pitch twice in one step can’t be changed live';
-  if (added.some(n => now.some(o => o !== n && cell(o) === cell(n)))) return drum ? 'Two hits on one pad can’t be put in the same step live' : 'The same pitch can’t be put in one step twice live';
+  if (added.some(n => now.some(o => o !== n && cell(o) === cell(n)))) return drum ? 'Two hits on one pad can’t be put in the same step live' + finer() : 'The same pitch can’t be put in one step twice live' + finer();
   if (drum && ops.some(([a, b]) => a?.x && b && a.n !== b.n)) return 'That hit has recorded pressure, which would be lost on another pad';
   return ops.length > 256 ? 'That’s too many notes at once' : ops.map(o => o.map(out));
 }
@@ -934,8 +940,9 @@ function hit(p) {
   const z = +$('zoom').value;
   const row = [...clip().notes].reverse().filter(n => rowOf.get(n.n) === p.row);
   for (const n of row) { const w = n.d * z, x = (p.t - n.t) * z; if (x >= 0 && x <= Math.max(w, 4)) return { n, edge: x > w - Math.min(6, w / 3) }; }
-  // A short note leaves no room for its handle, so there it reaches a little past the end.
-  for (const n of row) { const w = n.d * z, x = (p.t - n.t) * z; if (w < 14 && x > w && x <= Math.max(w, 4) + 7) return { n, edge: true }; }
+  // A short note leaves no room for its handle, so there it reaches a little past the end. A click there without a drag
+  // is for the step that is there.
+  for (const n of row) { const w = n.d * z, x = (p.t - n.t) * z; if (w < 14 && x > w && x <= Math.max(w, 4) + 7) return { n, edge: true, past: true }; }
   return null;
 }
 // The notes whose velocity a press at p changes: all that start there, or only the selected ones among them.
@@ -952,6 +959,7 @@ function hovered(e) {
   mouse = e && { clientX: e.clientX, clientY: e.clientY };
   const now = pointed(); if (now.size !== hot.size || [...now].some(n => !hot.has(n))) draw();
 }
+const drawn = (p, free) => ({ src: null, n: rows[p.row].n, t: free ? p.t : snap(p.t, x => Math.floor(x + EPS)), d: step(), v: lastV, x: false });
 function setVel(p) {
   const val = Math.max(1, Math.min(127, Math.round(($('scroll').clientHeight - 4 - p.vy) / (VEL - 14) * 127)));
   for (const n of velocityAt(p)) { n.v = val; lastV = val; }
@@ -967,11 +975,11 @@ $('scroll').addEventListener('pointerdown', e => {
   if (h) {
     if (e.shiftKey) { sel.has(h.n) ? sel.delete(h.n) : sel.add(h.n); return draw(); }
     const was = sel.has(h.n); if (!was) { sel.clear(); sel.add(h.n); }
-    drag = { kind: h.edge ? 'size' : 'move', before, n: h.n, p, from: new Map([...sel].map(n => [n, { ...n }])) };
+    drag = { kind: h.edge ? 'size' : 'move', before, n: h.n, p, past: h.past && { free: e.altKey }, from: new Map([...sel].map(n => [n, { ...n }])) };
   } else if (e.shiftKey) drag = { kind: 'box', x0: p.x, y0: p.y, x: p.x, y: p.y };
   else if (folded() && rows[p.row] && !rows[p.row].fits) { banner(`${rows[p.row].name} isn’t in ${NAMES[set.rootNote]} ${set.scale}. Turn off Scale lock to add it.`); refusal = true; return; }
   else if (rows[p.row] && p.t >= 0) {
-    const n = { src: null, n: rows[p.row].n, t: e.altKey ? p.t : snap(p.t, x => Math.floor(x + EPS)), d: step(), v: lastV, x: false };
+    const n = drawn(p, e.altKey);
     if (refusal) banner(''); clip().notes.push(n); sel.clear(); sel.add(n);
     drag = { kind: 'size', before, n, p: { ...p, t: n.t + n.d }, from: new Map([[n, { ...n }]]), fresh: true };
   }
@@ -1004,6 +1012,10 @@ $('scroll').addEventListener('pointermove', e => {
 });
 function finish(cancel) {
   const d = drag; drag = null; if (!d) return;
+  if (d.past && !d.moved && !cancel) {
+    const n = drawn(d.p, d.past.free);
+    if (n.t > d.n.t + EPS && !(folded() && !rows[d.p.row].fits)) { clip().notes.push(n); sel = new Set([n]); d.from = new Map([[n, { ...n }]]); d.fresh = true; }
+  }
   gestures = [gestures[1], !!d.fresh];
   if (d.kind === 'box') {
     const z = +$('zoom').value, [xa, xb] = [d.x0, d.x].sort((a, b) => a - b), [ya, yb] = [d.y0, d.y].sort((a, b) => a - b);
