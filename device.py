@@ -2,7 +2,7 @@
 
 argv: command, sets_root, [set_id, set_name, [base_sha, new_sha] or new_name]
 """
-import hashlib, json, os, sys, time
+import hashlib, json, os, sys, tarfile, time
 
 DATA = "/data/UserData"
 SCRATCH = DATA + "/Scratch"
@@ -58,7 +58,7 @@ def main():
                 if os.path.isfile(p):
                     st = os.stat(p)
                     sets.append(dict(id=set_id, name=name, size=st.st_size, mtime=st.st_mtime,
-                                     index=xattr(d, "song-index"), cloud=xattr(d, "local-cloud-state"),
+                                     index=xattr(d, "song-index"), cloud=xattr(d, "local-cloud-state"), color=xattr(d, "song-color"),
                                      open=is_open(root, set_id, state)))
         reply(sets=sets)
 
@@ -68,6 +68,10 @@ def main():
     if cmd == "read":
         with open(path, "rb") as f:
             sys.stdout.buffer.write(f.read())
+        return
+    if cmd == "pack":
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as t:
+            t.add(folder, arcname=name)
         return
 
     if cmd == "rename":

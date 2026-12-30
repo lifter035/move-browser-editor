@@ -31,7 +31,18 @@ class T(unittest.TestCase):
                 ("", [synth(name="Kick 90x Bass Driver", presetUri=preset)], "Kick 90x Bass Driver"), ("", [synth(presetUri=preset)], "Kick 90x Bass Driver"),
                 ("", [synth()], "Kick"), ("", [synth(parameters={})], "Synth"), ("Mine", [synth(name="Other")], "Mine"))
         rack = {"kind": "drumRack", "chains": [{"name": n, "devices": d, "drumZoneSettings": {"receivingNote": 36 + i}} for i, (n, d, _) in enumerate(pads)]}
-        self.assertEqual(song.drum_pads({"devices": [{"kind": "instrumentRack", "chains": [{"devices": [rack]}]}]}), [{"note": 36 + i, "name": want} for i, (_, _, want) in enumerate(pads)])
+        self.assertEqual(song.drum_pads({"devices": [{"kind": "instrumentRack", "chains": [{"devices": [rack]}]}]}), [{"note": 36 + i, "name": want, "muted": False} for i, (_, _, want) in enumerate(pads)])
+        rack["chains"][1]["mixer"] = {"speakerOn": False}; self.assertEqual([p["note"] for p in song.drum_pads({"devices": [rack]}) if p["muted"]], [37])
+
+    def test_what_was_played(self):
+        cell = {"kind": "drumCell", "parameters": {"Voice_Filter_Frequency": {"value": 1.0, "id": 7}, "Enabled": True}}
+        rack = {"kind": "drumRack", "parameters": {"Macro3": {"value": 0, "id": 2}}, "chains": [{"devices": [cell], "drumZoneSettings": {"receivingNote": 40}}]}
+        d = doc(); t = d["tracks"][0]; t["devices"] = [rack]; c = t["clipSlots"][0]["clip"]
+        c["envelopes"] = [{"parameterId": i, "breakpoints": [{"time": 0.5, "value": v}], "region": None} for i, v in ((7, 200.0), (2, True), (99, 1))]
+        c["notes"][0]["automations"] = {"Pressure": [{"time": 0.0, "value": 3}, {"time": 0.1, "value": 90.0}]}
+        got = song.summarize(d)["played"]["0,0"]
+        self.assertEqual(got["lanes"], [{"name": "Frequency", "pad": 40, "points": [[.5, 200.0]]}, {"name": "Macro 3", "pad": None, "points": [[.5, 1.0]]}, {"name": "Automation", "pad": None, "points": [[.5, 1.0]]}])
+        self.assertEqual(got["notes"], {0: {"Pressure": [[0.0, 3.0], [.1, 90.0]]}, 1: {"Pressure": [[.5, 9.0], [1.5, 3.0]]}})
 
     def test_noop_changes_nothing(self):
         d = doc()

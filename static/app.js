@@ -32,14 +32,14 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error);
   return j;
 }
-let refusal = false; // the banner says that a note is outside the scale
+let refusal = false; // what the banner refuses at the moment, so that it goes away once that works: true for a note outside the scale
 function banner(text, err) { refusal = false; $('banner').textContent = $('banner').title = text || ''; $('banner').className = !text ? 'empty' : err ? 'err' : ''; } // keeps its height, so the grid never moves under the pointer
 async function run(fn) {
   if (busy) return;
   busy = true; status();
   try { await fn(); } catch (e) { banner(e.message, true); } finally { busy = false; status(); }
 }
-const refused = k => { const t = (BLOCKED[k] || BLOCKED.failed)(); return t[0].toUpperCase() + t.slice(1) + '.'; };
+const refused = k => { const t = (BLOCKED[k] || (/ /.test(k) ? () => k.replace(/\.$/, '') : BLOCKED.failed))(); return t[0].toUpperCase() + t.slice(1) + '.'; };
 async function refreshSets() {
   sets = (await api('/api/sets')).sort((a, b) => (a.index ?? 999) - (b.index ?? 999));
   if (set) { const s = sets.find(x => x.id === set.id); if (s && s.open !== set.open) { set.open = s.open; if (!s.open && stepping) leaveSteps(); if (s.open) connect(); notice(); if (cur) selectClip(cur, true); } }
@@ -63,6 +63,7 @@ function show(data) {
   $('top').hidden = false; $('empty').hidden = true;
   touched.clear(); awaiting.clear(); liveClip = lastClip; stepping = placing = false; copied = null;
   attached = set.open; if (set.open) { auto = true; connect(); }
+  behind = null; solos = new Map(); $('tracks').hidden = false; drawMix(); listBehind();
   notice(); drawSets(); selectClip(cur);
 }
 // The clip to show when there is no better idea: one the Move is on, if there is one.
@@ -86,16 +87,48 @@ function save() {
 }
 
 // ---- chrome
+// The colours of the Set Overview's pads, close to how they look on the Move.
+const PADS = ['#ff3b30', '#ff5f2e', '#ff8a1e', '#dcb98a', '#ffe98a', '#d1a13b', '#ffd91a', '#f4f01e', '#b9ee2b', '#7fae5a', '#3be84a', '#23cf8a', '#5aa99a',
+  '#25d3c4', '#2cc5e0', '#2f9bf5', '#3c63f0', '#6a55f2', '#8f62ee', '#a94bf5', '#e03fe0', '#b45bc9', '#ff4fb8', '#f0718f', '#ff7ac0', '#f0a0e6'];
+const padColor = s => PADS[+s.color] || '#9b9fa5';
 function drawSets() {
   if ($('sets').querySelector('input')) return; // a name is being typed
-  $('sets').replaceChildren(...sets.map(s => {
-    const row = document.createElement('div'), b = document.createElement('button'), n = document.createElement('span'), pen = document.createElement('button');
-    n.textContent = s.name; b.append(n); b.setAttribute('aria-current', String(set?.id === s.id)); row.className = set?.id === s.id ? 'on' : '';
+  const find = $('find').value.trim().toLowerCase(), found = sets.filter(s => s.name.toLowerCase().includes(find));
+  $('sets').replaceChildren(...found.map(s => {
+    const row = document.createElement('div'), b = document.createElement('button'), n = document.createElement('span'), dot = document.createElement('i');
+    dot.style.setProperty('--c', padColor(s)); n.textContent = s.name; b.append(dot, n); b.setAttribute('aria-current', String(set?.id === s.id)); row.className = set?.id === s.id ? 'on' : '';
     if (s.open) { const m = document.createElement('small'); m.textContent = 'open'; b.append(m); }
-    b.title = s.open ? 'Open on the Move' : 'Open this set on the Move'; b.onclick = () => openSet(s);
-    pen.className = 'pen'; pen.textContent = '✎'; pen.title = 'Rename'; pen.setAttribute('aria-label', `Rename ${s.name}`); pen.onclick = () => rename(s, row);
-    row.append(b, pen); return row;
+    b.title = `${s.name}. ` + (s.open ? 'Open on the Move' : 'Open this set on the Move'); b.onclick = () => openSet(s);
+    const small = (sign, what, does, off) => { const x = document.createElement('button'); x.className = 'pen'; x.textContent = sign; x.title = off || what; x.disabled = !!off; x.setAttribute('aria-label', `${what} ${s.name}`); x.onclick = does; return x; };
+    const cloud = s.cloud && s.cloud !== 'notSynced';
+    row.append(b, small('✎', 'Rename', () => rename(s, row)), small('⧉', 'Duplicate', () => duplicateSet(s)),
+      small('×', 'Delete', () => deleteSet(s), s.open ? 'The open set can’t be deleted. Open another one first' : cloud ? 'Synced with Ableton Cloud: delete it on the Move or in Move Manager' : '')); return row;
   }));
+  if (!found.length && sets.length) { const none = document.createElement('p'); none.textContent = 'No set has that in its name.'; $('sets').append(none); }
+  // The pads as they are on the Move: the first one is at the bottom left.
+  const at = new Map(sets.map(s => [+s.index, s])), order = Array.from({ length: 32 }, (_, i) => (3 - Math.floor(i / 8)) * 8 + i % 8);
+  $('map').classList.toggle('found', !!find);
+  $('map').replaceChildren(...order.map(i => {
+    const b = document.createElement('button'), s = at.get(i); if (!s || s.index == null) { b.disabled = true; b.setAttribute('aria-label', `Pad ${i + 1}, empty`); return b; }
+    b.style.setProperty('--c', padColor(s)); b.title = `${s.name}, pad ${i + 1}`; b.setAttribute('aria-label', b.title); b.classList.toggle('open', !!s.open); b.classList.toggle('hit', !!find && found.includes(s));
+    b.onclick = () => openSet(s); return b;
+  }));
+}
+// Both are done in the Move's Set Overview, with Copy or Delete and the set's pad.
+function setAct(what, s, busyText, doneText) {
+  if (busy) return;
+  run(async () => {
+    banner(busyText); connect();
+    for (let i = 0; i < 80 && !live(true); i++) await new Promise(r => setTimeout(r, 100));
+    const why = live(true) ? await act(what, [0, 0], { set: s.id }) : 'off';
+    dropMoveUndo(); await refreshSets();
+    banner(why ? refused(why) : doneText, !!why);
+  });
+}
+const duplicateSet = s => setAct('copyset', s, `Duplicating “${s.name}” on the Move…`, `“${s.name}” duplicated. The copy is on the next free pad.`);
+function deleteSet(s) {
+  if (!busy && confirm(`Delete “${s.name}” from the Move? This can’t be undone there. A backup is made on this computer first, in the editor’s backups folder.`))
+    setAct('dropset', s, `Backing up and deleting “${s.name}”…`, `“${s.name}” deleted. The backup is in backups/${s.id}.`);
 }
 function rename(s, row) {
   const f = document.createElement('input'); f.value = s.name; f.maxLength = 60; f.setAttribute('aria-label', 'New name');
@@ -147,7 +180,7 @@ function followSet() {
 }
 function status() {
   $('save').hidden = !!set?.open; $('save').disabled = busy || !set || !dirtyList().length;
-  $('play').hidden = $('halt').hidden = !set?.open; $('play').disabled = $('halt').disabled = !live();
+  $('play').hidden = $('halt').hidden = !set?.open; $('play').disabled = $('halt').disabled = !live(); mixer();
   $('reload').disabled = busy; $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
   const c = clip(), len = c ? (c.loopEnd - c.loopStart) / bar() : 0, no = !c || c.blank || locked() || (stepping && !tp.link);
   $('ls').disabled = $('ll').disabled = no; $('ls').step = stepping ? 1 : .25; $('grid').disabled = stepping && !tp.link;
@@ -162,8 +195,11 @@ function status() {
 function drawClips() {
   const out = []; if (copied && !clips[copied[0]][copied[1]]) { copied = null; placing = false; }
   $('clips').classList.toggle('placing', placing);
+  for (let j = 0; j < 8; j++) {
+    const b = document.createElement('button'); b.className = 'col'; b.textContent = `▶ ${j + 1}`; b.setAttribute('aria-label', `Launch column ${j + 1}`); b.disabled = !live() || placing;
+    b.title = 'Launch this column on all four tracks, at the next bar. Tracks without a clip in it stop; with Shift-click they go on with what they play'; b.onclick = e => goColumn(j, e.shiftKey); out.push(b);
+  }
   set.tracks.forEach((t, i) => {
-    const l = document.createElement('div'); l.textContent = t.name || `${i + 1} ${t.kind === 'audio' ? 'Audio' : t.pads ? 'Drums' : 'Melodic'}`; out.push(l);
     clips[i].forEach((c, j) => {
       const box = document.createElement('div'), b = document.createElement('button'), can = set.open && i < 4; box.append(b); box.className = 'slot'; box.style.setProperty('--c', COLORS[i % 4]);
       b.setAttribute('aria-label', `Track ${i + 1}, clip ${j + 1}${c ? '' : ', empty'}`);
@@ -205,6 +241,75 @@ function marks() {
     }
   }));
 }
+const trackName = i => { const t = set.tracks[i]; return t.name || `${i + 1} ${t.kind === 'audio' ? 'Audio' : t.pads ? 'Drums' : 'Melodic'}`; };
+// ---- the mixer. A volume slider goes by the clicks of the Move's wheel, 4 per value here, from the bottom up.
+const FADER = [6, 4.78, 3.55, 2.33, 1.11, 0, -1.22, -2.45, -3.67, -4.89, -6.11, -7.34, -8.56, -9.78, -11.01, -12.23, -13.45, -14.68, -15.9, -17.12, -18.38, -19.96, -21.91, -24.24, -26.93, -30.01, -33.45,
+  -37.27, -41.46, -46.02, -50.96, -56.27, -62.23, -70];
+const toDb = x => { const k = Math.min(32, Math.floor((132 - x) / 4)), f = (132 - x) / 4 - k; return FADER[k] + (FADER[k + 1] - FADER[k]) * f; };
+const fromDb = db => { const k = Math.max(0, Math.min(32, FADER.findIndex((d, i) => i && db >= d) - 1)); return 132 - 4 * (k + (FADER[k] - Math.max(db, -70)) / (FADER[k] - FADER[k + 1])); };
+const dbText = db => db <= -69.9 ? '−∞ dB' : `${db.toFixed(1).replace('-', '−')} dB`;
+const mixOf = i => live() && tp.mix?.[i] || set.tracks[i].mix || [false, false, 0];
+let wanted = new Map(); // track -> the volume being dragged to
+function drawMix() {
+  wanted.clear();
+  $('mix').replaceChildren(document.createElement('div'), ...set.tracks.map((t, i) => {
+    const row = document.createElement('div'), n = document.createElement('span'), m = document.createElement('button'), s = document.createElement('button'), v = document.createElement('input');
+    n.textContent = n.title = trackName(i); row.append(n); if (i > 3) return row;
+    m.className = 'm'; m.textContent = 'M'; m.title = 'Mute'; m.setAttribute('aria-label', `Mute ${trackName(i)}`); m.onclick = () => tweak('mute', !mixOf(i)[0], [i, 0]);
+    s.className = 's'; s.textContent = 'S'; s.title = 'Solo'; s.setAttribute('aria-label', `Solo ${trackName(i)}`); s.onclick = () => tweak('solo', !mixOf(i)[1], [i, 0]);
+    v.type = 'range'; v.min = 0; v.max = 132; v.setAttribute('aria-label', `Volume of ${trackName(i)}`);
+    v.oninput = () => { n.textContent = dbText(toDb(+v.value)); volumeTo(i, toDb(+v.value)); }; v.onchange = () => { n.textContent = trackName(i); v.blur(); };
+    v.ondblclick = () => { v.value = fromDb(0); volumeTo(i, 0); };
+    row.append(m, s, v); return row;
+  }));
+  mixer();
+}
+async function volumeTo(i, db) {
+  const running = wanted.has(i); wanted.set(i, db); if (running) return; // the last one asked for is sent once the one before has arrived
+  for (let sent; sent !== wanted.get(i);) { sent = wanted.get(i); const why = await tweak('volume', sent, [i, 0]); if (why) break; }
+  wanted.delete(i); mixer();
+}
+// Called often: only touches what changed.
+function mixer() {
+  if (!set) return;
+  const on = live(), set_ = (x, k, v) => { if (x[k] !== v) x[k] = v; };
+  [...$('mix').children].slice(1, 5).forEach((row, i) => {
+    const [n, m, s, v] = row.children; if (!v) return;
+    const [muted, solo, db] = mixOf(i); set_(m, 'ariaPressed', String(muted)); set_(s, 'ariaPressed', String(solo)); set_(m, 'disabled', !on); set_(s, 'disabled', !on); set_(v, 'disabled', !on);
+    if (row.classList.contains('muted') !== muted) row.classList.toggle('muted', muted);
+    if (!wanted.has(i)) { const x = String(Math.round(fromDb(db))); if (v.value !== x) v.value = x; set_(v, 'title', `Volume ${dbText(db)}. Double-click for 0 dB`); }
+  });
+  for (const b of $('clips').querySelectorAll('.col')) set_(b, 'disabled', !on || placing);
+  const field = (id, v) => { const f = $(id); set_(f, 'disabled', !on); if (!tweaking && document.activeElement !== f && f.value !== String(v)) f.value = v; }; // not while it is being typed in
+  field('tempo', +set.tempo.toFixed(2)); field('groove', Math.round(set.groove ?? 0)); field('root', set.rootNote); field('scale', set.scale);
+}
+// Change something the Move can also undo. Comes back with what was in the way, or ''.
+async function tweak(what, value, at = [0, 0]) {
+  if (!live()) return 'off';
+  dropMoveUndo();
+  const why = await act(what, at, { value }); if (why) banner(refused(why), true); else if (refusal === what) banner('');
+  if (why) refusal = what; mixer(); return why;
+}
+const dropMoveUndo = () => { undo = undo.filter(s => !s.gone); redo = redo.filter(s => !s.gone); status(); }; // the Move's Undo would take back something else now
+// Tempo, groove, key and scale as they are on the Move now. After a set was opened they can be the new one's for a moment.
+let songSeen = '', songAt = 0;
+function followSong() {
+  const m = tp.song, now = m && set.open && tp.saved?.startsWith(set.id + ':') ? JSON.stringify(m) : '';
+  if (now !== songSeen) { const first = !songSeen; songSeen = now; if (first || !tweaking) songAt = performance.now(); }
+  if (!now || !tweaking && performance.now() - songAt < 1000 || busy || starting || drag) return;
+  if (Math.abs(m.tempo - set.tempo) > .004 || Math.abs(m.groove - (set.groove ?? 0)) > .4) { set.tempo = m.tempo; set.groove = m.groove; mixer(); }
+  if (m.root === set.rootNote && m.scale === set.scale) return;
+  set.rootNote = m.root; set.scale = m.scale; if (cur && clip()) { buildRows(); changed(); } mixer();
+}
+let tweaking = false; // the set's settings are being changed from here, so what the Move says is about this set
+async function setSong(what, value) { tweaking = true; const why = await tweak(what, value); setTimeout(() => { tweaking = false; mixer(); }, 300); return why; }
+// A whole column: all four slots are pressed at once, so everything changes at the same bar.
+async function goColumn(j, keep) {
+  if (busy || drag || !live()) return;
+  if (keep && !clips.slice(0, 4).some(t => t[j])) return banner(`There are no clips in column ${j + 1}.`, true);
+  const why = await act('column', [0, j], { value: keep }); if (why) return banner(refused(why), true);
+  const at = [cur ? cur[0] : 0, j]; if (at[0] < 4 && clips[at[0]][j]?.notes) go(at);
+}
 // ---- launching: the Move does all of this itself, so clips start and stop at the next bar, as they do there
 async function go(at) {
   if (busy || drag) return;
@@ -240,7 +345,7 @@ function pickUp(at, place) {
   if (busy || drag) return;
   if (!live() || at[0] > 3) return banner('Clips can only be copied in the set that is open on the Move, while it is connected.', true);
   if (!clips[at[0]][at[1]]) return banner('This slot is empty, so there is nothing to copy.', true);
-  copied = at; placing = place; drawClips();
+  shelf = null; copied = at; placing = place; drawClips();
   banner(`${called(at)} copied. ` + (place ? 'Click the slot to put it in, or press Esc.' : `Go to another slot and press ${CMD}V.`));
 }
 function putDown() { placing = false; copied = null; banner(''); drawClips(); }
@@ -289,6 +394,30 @@ async function undelete(s) {
   if (s.on) go(s.at);
 }
 async function transportTo(on) { if (busy || !live()) return; const why = await act(on ? 'play' : 'halt'); if (why) banner(refused(why), true); }
+// ---- muted drum pads. The Move only mutes them, so solo here is: mute the others, and later bring back what was there.
+const padMutes = t => new Set(live() && tp.mutes?.[t] || (set.tracks[t].pads || []).filter(p => p.muted).map(p => p.note));
+let solos = new Map(); // track -> { pad, muted: which were muted before }
+const main = n => n >= 36 && n <= 51;
+function soloed(t, muted = padMutes(t)) { // the one pad that can be heard
+  const on = set.tracks[t].pads.filter(p => main(p.note) && !muted.has(p.note)); return on.length === 1 && muted.size > 1 ? on[0].note : null;
+}
+function mutePad(n, solo) {
+  const t = cur[0], muted = padMutes(t), all = set.tracks[t].pads.map(p => p.note).filter(main);
+  if (!live() || !main(n)) return;
+  let goal = new Set(muted);
+  if (!solo) { goal.has(n) ? goal.delete(n) : goal.add(n); solos.delete(t); }
+  else if (soloed(t, muted) === n) { goal = solos.get(t)?.pad === n ? new Set(solos.get(t).muted) : new Set(); solos.delete(t); }
+  else { if (soloed(t, muted) === null || !solos.has(t)) solos.set(t, { pad: n, muted }); solos.get(t).pad = n; goal = new Set(all.filter(p => p !== n)); }
+  tweak('pads', all.filter(p => goal.has(p) !== muted.has(p)).map(p => [p, goal.has(p)]), [t, 0]).then(draw);
+}
+// The sound of a pad or a note, played by the Move.
+let heard = null, hearing = 0;
+async function hear(n) {
+  if (!live() || cur[0] > 3) return banner('Sounds can only be played in the set that is open on the Move, while it is connected.', true);
+  if (hearing > 2) return; // clicked faster than it can play
+  hearing++; heard = n; draw(); const why = await act('hear', cur, { value: [n, 100] }); hearing--; heard = null; draw();
+  if (why) { banner(refused(why), true); refusal = 'hear'; } else if (refusal === 'hear') banner('');
+}
 function mini(c, color) {
   const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), ps = c.notes.map(n => n.n);
   const lo = Math.min(...ps), span = Math.max(1, Math.max(...ps) - lo), len = c.loopEnd - c.loopStart;
@@ -307,7 +436,7 @@ function put(at, c) { // a clip as it was before, which for a slot that is empty
   else clips[at[0]][at[1]] = c;
 }
 const clip = () => cur && clipAt(cur);
-const title = () => { const { upper, lower } = set.timeSignature; $('name').textContent = set.name; $('info').textContent = `${+set.tempo.toFixed(2)} BPM · ${upper}/${lower} · ${NAMES[set.rootNote] ?? ''} ${set.scale ?? ''}`; };
+const title = () => { const { upper, lower } = set.timeSignature; $('name').textContent = set.name; $('info').textContent = `${upper}/${lower}`; if (set.scale && ![...$('scale').options].some(o => o.value === set.scale)) $('scale').add(new Option(set.scale)); mixer(); };
 const step = () => +$('grid').value, rate = () => tp.grid || 4; // the grid drawn here; the Move's, in steps per beat
 const bar = () => set.timeSignature.upper * 4 / set.timeSignature.lower;
 const barAt = t => Math.floor(t / bar() + EPS) * bar(); // the grid starts anew in every bar
@@ -315,6 +444,8 @@ const snap = (t, round = Math.round) => { const b = barAt(t); return b + Math.mi
 const nextEmpty = () => clips[cur[0]].findIndex((c, i) => !c && i > cur[1]) >= 0 ? clips[cur[0]].findIndex((c, i) => !c && i > cur[1]) : clips[cur[0]].findIndex(c => !c);
 const snapshot = (at = cur) => ({ at, data: JSON.stringify(clipAt(at)) });
 function pushUndo(s) { undo.push(s); if (undo.length > 300) undo.shift(); redo = []; }
+let rewound = null; // the last step that the Move's own Undo took back
+const quick = ([a, b]) => !b || !a && b[3] === 100 && Math.abs(b[2] - 1 / rate()) < EPS && Math.abs(b[1] * rate() - Math.round(b[1] * rate())) < EPS; // a tap of its step does it, and many are tapped in one go
 function step_(from, to) {
   if (from[from.length - 1]?.gone) { // the Move's own Undo
     if (busy || drag) return;
@@ -333,13 +464,24 @@ function step_(from, to) {
   to.push(snapshot(s.at));
   const c = JSON.parse(s.data);
   if (c?.blank) return unmake(s.at);
-  if (stepping && c) { // notes past the end of the loop stay on the Move, whatever was undone
+  if (stepping && c) { // notes that can't be reached, past the end of the loop, stay on the Move, whatever was undone
     if (s.double) c.notes = copy(clip().notes);
-    else c.notes = c.notes.filter(n => n.t < c.loopEnd - EPS).concat(copy(onMove.filter(n => n.t >= c.loopEnd - EPS)));
+    else { const end = within(c, clip()).end; c.notes = c.notes.filter(n => n.t < end - EPS).concat(copy(onMove.filter(n => n.t >= end - EPS))); }
+  }
+  if (stepping && c && from === undo && tp.link && tp.steps === 'ok') { // the Move's own Undo is exact and quick: it is used where step presses can't bring the notes back, or take long
+    const was = JSON.parse(s.data), now = clip(); tune(c);
+    const ops = noteDiff(onMove, c.notes, within(c, now)), moved = c.loopStart !== now.loopStart || c.loopEnd !== now.loopEnd;
+    if (typeof ops === 'string' || ops.filter(o => !quick(o)).length > (drum ? 3 : 1) || was.notes.some(n => n.x && !onMove.some(m => m.x && same(m) === same(n)))) { // or would lose recorded pressure
+      put(s.at, was); sel.clear(); markSent(was); rewound = { s, id: pressId + 1 };
+      post({ rewind: [was.notes.map(n => [n.n, n.t, n.d, n.v]), [was.loopStart, was.loopEnd]], ...(typeof ops !== 'string' && !moved && ops.length <= 256 && { ops }) }); banner('');
+      return selectClip(s.at, true);
+    }
   }
   put(s.at, c); sel.clear();
+  bare = true; // it was made like that before, or is on its way back to it
   if (clipAt(s.at)) selectClip(s.at, true);
   else selectClip(anyClip());
+  bare = false;
 }
 // Undo of the first note in an empty slot takes the clip away again, as on the Move.
 function unmake(at) {
@@ -358,8 +500,8 @@ function selectClip(at, keep) {
   if (stepping && !(at && cur && at[0] === cur[0] && at[1] === cur[1])) leaveSteps();
   const same = keep && cur && at && cur[0] === at[0] && cur[1] === at[1];
   cur = at; sel.clear();
-  for (const id of ['tools', 'edit', 'hint']) $(id).hidden = !at;
-  if (at) { buildRows(); layout(); }
+  for (const id of ['tools', 'edit', 'foot']) $(id).hidden = !at;
+  if (at) { buildRows(); layout(); } listBehind();
   changed(); if (at && !same) { center(); draw(); } // once everything above it has its size
   autoSteps();
 }
@@ -381,10 +523,10 @@ function buildRows() {
   }
   const g = $('cv').getContext('2d'), wide = s => g.measureText(s).width; g.font = FONT; // room for the longest name, up to a point
   for (const r of rows) if (wide(r.name) > 208) { while (wide(r.name + '…') > 208) r.name = r.name.slice(0, -1); r.name = r.name.trimEnd() + '…'; }
-  KEY = Math.max(128, Math.ceil(Math.max(...rows.map(r => wide(r.name)))) + 16);
-  $('hint').textContent = (drum ? 'Click a step to add or remove a hit.' : 'Click to add a note and drag to set its length. Double-click a note to delete it.')
-    + ' Drag notes to move them, or their right edge to resize. Shift-drag selects. Hold Alt to ignore the grid. Drag in the bottom lane for velocity.'
-    + (clip().envelopes ? ' This clip also has parameter automation, which is kept as it is.' : '');
+  KEY = Math.max(128, Math.ceil(Math.max(...rows.map(r => wide(r.name)))) + 16) + (drum ? 44 : 0); // and for M and S
+  lanes();
+  $('hint').textContent = (drum ? 'Click a step to add or remove a hit.' : 'Click to add a note, drag to set its length, double-click to delete it.')
+    + ` Drag notes or their right edge, Shift-drag to select, hold Alt to ignore the grid. ${CMD}C, ${CMD}V, ${CMD}D: copy, paste, repeat the selected notes. Click a name to hear it.`;
 }
 const rowNear = n => rows.reduce((best, r, i) => Math.abs(r.n - n) < Math.abs(rows[best].n - n) ? i : best, 0);
 let built = null; // the notes outside the scale that the rows were made for
@@ -429,8 +571,9 @@ function resolve(touched) {
   list.forEach((a, i) => { for (const b of list.slice(i + 1)) if (!dead.has(a) && a.n === b.n && a.t + a.d > b.t + EPS) { if (b.t - a.t < EPS) dead.add(a); else a.d = b.t - a.t; } });
   for (const a of list) if (!dead.has(a)) for (const b of c.notes) {
     if (touched.has(b) || dead.has(b) || a.n !== b.n) continue;
-    if (b.t >= a.t - EPS && b.t < a.t + a.d - EPS) dead.add(b);
-    else if (b.t < a.t && b.t + b.d > a.t + EPS) b.d = a.t - b.t;
+    const early = b.t < c.loopStart - 1e-9 && a.t > c.loopStart - 1e-9; // recorded a hair before the start: the Move only cuts it short
+    if (!early && b.t >= a.t - EPS && b.t < a.t + a.d - EPS) dead.add(b);
+    else if (b.t < a.t && b.t + b.d > a.t + (early ? 0 : EPS)) b.d = a.t - b.t;
   }
   c.notes = c.notes.filter(n => !dead.has(n)); for (const n of dead) sel.delete(n);
 }
@@ -452,33 +595,46 @@ function nudge(dt, dr) {
 
 // ---- live
 const VERSION = document.documentElement.dataset.version, CLIENT = Math.random().toString(36).slice(2, 12);
-let es = null, tp = {}, tpAt = 0, again = 0, goTo = null;
+let looks = ''; // what else is drawn in the grid: muted pads, and which clip the track behind plays
+let es = null, tp = {}, tpAt = 0, workAt = 0, again = 0, goTo = null;
 function connect() {
   if (es) return;
   liveClip = lastClip = null; // from an earlier connection: may be out of date
   es = new EventSource(`/api/live?v=${VERSION}&c=${CLIENT}`);
   es.onmessage = e => {
-    const had = tp.link, grid = tp.grid; tp = JSON.parse(e.data); tpAt = performance.now();
+    const had = tp.link, grid = tp.grid, work = String(tp.work); tp = JSON.parse(e.data); tpAt = performance.now(); if (String(tp.work) !== work) workAt = tpAt;
+    if (tp.done && tp.done.id !== doneId) doneAt = tpAt; // before anything asks how long ago that was
     if (tp.grid && tp.grid !== grid && set?.open) sameGrid();
     if (tp.clip) liveClip = lastClip = tp.clip;
     for (const [id, done] of waits) if (tp.error || (tp.done?.id >= id && tp.done.id <= pressId)) { waits.delete(id); done(tp.error ? 'off' : tp.done.refused?.[id] || ''); }
-    if (!tp.error) { meter(); applyLive(); dropDeleted(); followSet(); }
-    marks();
+    if (!tp.error) { meter(); followSong(); applyLive(); dropDeleted(); followSet(); }
+    marks(); mixer();
+    const look = set && cur ? JSON.stringify([tp.mutes?.[cur[0]], behind !== null && tp.now?.[behind]]) : ''; if (look !== looks) { looks = look; draw(); }
     if (goTo && tp.done?.id === goTo.id && tp.done.slot != null && clips[goTo.track]?.[tp.done.slot]?.notes && !busy && !drag) { const at = [goTo.track, tp.done.slot]; goTo = null; selectClip(at); banner(`Copied to clip ${at[1] + 1}.`); }
     if (had !== tp.link) { if (set?.open && /^(This set is open|Without the Editor)/.test($('banner').textContent)) notice(); status(); autoSteps(); }
     if (tp.error) { es.close(); es = null; lost(tp.error, /^Lost/.test(tp.error)); }
     if (tp.done && tp.done.id !== doneId) {
-      doneId = tp.done.id; doneAt = performance.now();
+      doneId = tp.done.id;
+      if (tp.done.lost && !tp.done.problem) banner(`${$('banner').textContent} ${tp.done.lost === 1 ? 'One of them' : tp.done.lost + ' of them'} lost recorded pressure or bend. Undo brings it back.`.trim());
       if (tp.done.missed) banner(`${tp.done.missed === 1 ? '1 note was' : tp.done.missed + ' notes were'} left out of the copy: recorded a hair before the start, and that ${drum ? 'pad has other hits on the' : 'pitch has another note on the'} first step.`);
     }
     if (stepping && tp.done?.problem && tp.done.id === pressId && failed !== pressId && !busy) {
       failed = pressId; undo = undo.filter(u => u.press !== pressId);
+      if (rewound?.id === pressId && tp.done.problem === 'stopped') { redo.pop(); undo.push(rewound.s); } // the next Undo goes on from there
       const reason = (BLOCKED[tp.done.problem] || BLOCKED.failed)(), why = `Not everything reached the Move (${reason}). This is its current version.`;
       const [t, s] = pressAt.split(',').map(Number);
       // With the module, carry on from what the Move has now. Without it, wait for the Move to save.
       if (tp.filled?.[t] && !tp.filled[t].includes(s)) { gone([[t, s]]); banner(`The clip wasn’t made (${reason}).`, true); }
-      else if (tp.link && lastClip?.set === set.id && [lastClip.track, lastClip.slot].join() === pressAt) { resync = 'lost'; goTo = null; liveClip = lastClip; applyLive(); banner(why, true); }
-      else run(() => stopSteps(why));
+      else if (tp.done.problem === 'stopped' && tp.link && lastClip?.set === set.id && [lastClip.track, lastClip.slot].join() === pressAt) { resync = 'kept'; goTo = null; liveClip = lastClip; applyLive(); banner('Stopped. This is what the Move has now. Undo takes that back too.'); }
+      else if (tp.link && lastClip?.set === set.id && [lastClip.track, lastClip.slot].join() === pressAt) {
+        const had = JSON.parse(undo[undo.length - 1]?.data || 'null'), [a, b] = lastClip.loop || [], keep = tp.done.problem !== 'changed';
+        const none = had?.notes && had.loopStart === a && had.loopEnd === b && keys(had.notes) === keys(lastClip.notes.map(([n, t, d, v]) => ({ n, t, d, v })));
+        resync = keep ? 'kept' : 'lost'; goTo = null; liveClip = lastClip; applyLive(); banner(none ? `Nothing was changed (${reason}).` : why + (keep && undo.length ? ' Undo takes back what did.' : ''), true);
+      }
+      else if (tp.link) { // the module only shows a clip after two seconds
+        resync = 'lost'; goTo = null; banner(why, true); const id = pressId;
+        setTimeout(() => { if (resync === 'lost' && pressId === id && stepping) run(() => stopSteps(why)); }, 3000);
+      } else run(() => stopSteps(why));
     }
     transport();
   };
@@ -507,15 +663,16 @@ function transport() {
   if (set?.open && !tp.error) {
     if (stepping && live() && tp.next[cur[0]] === cur[1]) s = '● Starts at the next bar';
     else if (waits.size && tp.steps !== 'ok') s = 'Switching on the Move…';
-    else if (stepping) { warn = tp.steps !== 'ok'; s = warn ? (BLOCKED[tp.steps] || (() => 'Connecting…'))() : pressing() ? '● Changing it on the Move…' : clip()?.blank ? '● Empty slot. Add a note to make a clip' : tp.link ? '● Live both ways' : '● Live: edits go to the Move'; }
+    else if (stepping) { warn = tp.steps !== 'ok'; s = warn ? (BLOCKED[tp.steps] || (() => 'Connecting…'))() : pressing() ? '● Changing it on the Move…' + (tp.work?.[1] > 5 ? ` ${tp.work[0]} of ${tp.work[1]}` : '') : clip()?.blank ? '● Empty slot. Add a note to make a clip' : tp.link ? '● Live both ways' : '● Live: edits go to the Move'; }
     else if (starting) s = 'Connecting…';
     else if (cur) { const no = canStep(); s = no ? 'View only. ' + no : 'Connecting…'; warn = true; }
   }
   // For a moment after a clip has started, the check whether it can be edited is still from before.
   if (!(stepping && live() && tp.now[cur[0]] === cur[1] && (tp.steps === 'clip' || tp.steps === 'leaving' && tp.next[cur[0]] == null))) {
-    if (t.textContent !== s) t.textContent = s;
+    if (t.textContent !== s) t.textContent = t.title = s;
     t.className = warn ? 'warn' : '';
   }
+  const long = pressing() && tp.work?.[1] > 5; if ($('cancel').hidden === !!long) { $('cancel').hidden = !long; $('cancel').disabled = false; }
   const on = live() && tp.playing, p = $('play');
   if (p.getAttribute('aria-pressed') !== String(!!on)) p.setAttribute('aria-pressed', String(!!on));
   if (p.disabled !== !live()) p.disabled = $('halt').disabled = !live();
@@ -543,7 +700,7 @@ const CALM = matchMedia('(prefers-reduced-motion: reduce)');
 const sameGrid = () => { $('grid').value = String(1 / rate()); if (cur) draw(); }; // as on the Move
 let stepping = false, auto = true, starting = false, onMove = [], lastPress = 0, checking = false;
 let pressId = Math.floor(Math.random() * 1e9), pressAt = null, sending = Promise.resolve(), failed = 0, doneId = 0, doneAt = 0, resync = '';
-const pressing = () => !!es && touched.size > 0 && tp.done?.id !== pressId && performance.now() - lastPress < 60000; // the Move is still being worked on
+const pressing = () => !!es && touched.size > 0 && tp.done?.id !== pressId && performance.now() - Math.max(lastPress, workAt) < 60000; // the Move is still being worked on, and gets on with it
 const quiet = () => pressing() ? 0 : performance.now() - Math.max(lastPress, doneAt); // ms since the last press landed
 const waits = new Map(); // what was asked of the Move's own controls -> who wants to know how that went
 // Is the state of the Move known, and is it on this set? (or: on any set)
@@ -556,12 +713,13 @@ const BLOCKED = {
   leaving: () => live() && tp.next[cur[0]] >= 0 ? 'Another clip is about to start on this track. Click this one to keep it playing' : 'This clip is about to stop. Click it to keep it playing',
   view: () => 'The Move shows something else. Click this clip to go back to its steps', loop: () => 'The Move is in Loop Mode. Click this clip to leave it', gone: () => 'that clip is no longer there', set: () => 'its place on the Move isn’t clear', bar: () => 'the Move didn’t confirm which bar it was showing', pad: () => 'the Move didn’t select the pad', grid: () => 'The Move’s step grid doesn’t fit this time signature. Choose another one there (Shift + step 3)',
   regrid: () => 'the step grid was just changed on the Move',
-  module: () => 'Close the Schwung module on the Move', shift: () => 'Release Shift on the Move', unknown: () => 'Can’t read the Move’s state', long: () => 'the clip can’t be longer than 16 bars', full: () => 'this track has no empty clip slot',
+  module: () => 'Close the Schwung module on the Move', shift: () => 'Release Shift on the Move, or tap it if it is locked', unknown: () => 'Can’t read the Move’s state', long: () => 'the clip can’t be longer than 16 bars', full: () => 'this track has no empty clip slot',
   link: () => 'Editor Link isn’t running on the Move', off: () => 'there is no live connection', changed: () => 'the clip had just changed on the Move', crowded: () => drum ? 'two hits on one pad would share a step' : 'there was no free step nearby to make the note in',
   pads: () => 'the pads’ lights couldn’t be read', range: () => 'a note would be out of range', end: () => 'a note would start too close to the end of the clip',
   before: () => 'a note sits before the start of the loop', start: () => 'the loop doesn’t start on one of the Move’s steps', bars: () => 'the loop has to start on a bar line and end on a 1/16 step',
   early: () => 'a note sits just before the start of the clip, where the Move’s steps can’t reach it',
-  pressure: () => (drum ? 'that hit' : 'that note') + ' has recorded pressure or bend, which would be lost', failed: () => 'the Move didn’t respond as expected',
+  stopped: () => 'you stopped it', recording: () => 'the Move is recording, so this would be recorded', muted: () => 'all pads are muted, so the Move doesn’t show which one is selected. Unmute one first',
+  sets: () => 'all 32 pads of the Set Overview are taken', open: () => 'this set is open on the Move', pressure: () => (drum ? 'that hit' : 'that note') + ' has recorded pressure or bend, which would be lost', failed: () => 'the Move didn’t respond as expected',
 };
 function canStep() {
   const c = clip();
@@ -721,13 +879,18 @@ function gone(list) {
 }
 // The Move's knobs turn in small steps, so what it ends up with can be a hair off what was drawn. Take over its values.
 // Up to the clip's end a length can be a whole click short: a note that reaches over it would be split there.
-const near = (drawn, there) => drawn.n === there.n && Math.abs(drawn.t - there.t) < Math.max(.0014, .0056 / rate()) && Math.abs(drawn.v - there.v) < .51
+const ahead = n => n.t < clip().loopStart - 1e-9; // recorded before the first step, if only by a hair: never the same as one on it
+const near = (drawn, there) => drawn.n === there.n && ahead(drawn) === ahead(there) && Math.abs(drawn.t - there.t) < Math.max(.0014, .0056 / rate()) && Math.abs(drawn.v - there.v) < .51
   && (Math.abs(drawn.d - there.d) < .0128 || drawn.d > there.d && drawn.d - there.d < .0265 && drawn.t + drawn.d > clip().loopEnd - .015);
 function settled(c, live, loopStart, loopEnd) {
+  // One from just before the start that was the rest of a note held past the end goes when that is changed, and is made again on the first step.
+  for (const n of c.notes) if (ahead(n) && !live.some(m => m.n === n.n && ahead(m)) && !c.notes.some(o => o !== n && o.n === n.n && Math.abs(o.t - loopStart) < 1e-3)) { const m = live.find(m => m.n === n.n && Math.abs(m.t - loopStart) < 1e-3); if (m) n.t = m.t; }
+  // What is left of a hit from just before the start, after another landed on the first step, can go at any time.
+  c.notes = c.notes.filter(n => n.t > loopStart - 1e-9 || n.d > 1e-5 || live.some(m => m.n === n.n && m.t < loopStart - 1e-9));
   if (c.notes.length !== live.length || Math.abs(c.loopStart - loopStart) > EPS || Math.abs(c.loopEnd - loopEnd) > EPS) return false;
   const free = new Set(live), pairs = [];
   for (const n of c.notes) { const m = [...free].find(m => near(n, m)); if (!m) return false; free.delete(m); pairs.push([n, m]); }
-  for (const [n, m] of pairs) { n.t = m.t; n.d = m.d; n.v = m.v; }
+  for (const [n, m] of pairs) { n.t = m.t; n.d = m.d; n.v = m.v; n.x = m.x; }
   onMove = copy(c.notes); touched.set(cur.join(), copy(c.notes)); orig[cur[0]][cur[1]] = JSON.stringify(c);
   drawClips(); status(); draw();
   return true;
@@ -777,56 +940,72 @@ function stepDiff(before, now) {
   return new Set(hits.map(String)).size === hits.length ? hits : null;
 }
 // The same as [from, to] pairs, for the module-guided editing of time, length and velocity. A string says why it can't be done.
-const EARLY = 'The Move recorded that note a hair before the clip starts, where its steps can’t reach it. It can only be removed on the Move';
-function noteDiff(before, now) {
-  const { removed, added } = changes(before, now), ops = [], left = new Set(added), { loopStart: start, loopEnd: end } = clip(), out = n => n && [n.n, n.t, n.d, n.v];
+const EARLY = 'The Move recorded that note a hair before the clip starts, where its steps can’t reach it. It can only be changed on the Move, or deleted together with everything else on its pad';
+let bare = false; // may notes that have to be made again lose their recorded pressure? Undo brings it back
+function noteDiff(before, now, { start, end }) {
+  const { removed, added } = changes(before, now), ops = [], out = n => n && [n.n, n.t, n.d, n.v];
   const id = n => n.lid !== undefined ? 'l' + n.lid : n.src != null ? 's' + n.src : null;
   const pair = (a, b) => { left.delete(b); ops.push([a, b]); };
-  const rest = removed.filter(a => { const b = id(a) && [...left].find(b => id(b) === id(a)); if (b) pair(a, b); return !b; });
+  for (const a of removed.filter(n => n.t < start - 1e-9)) { // one that is only cut short by a note on the first step: the Move does that
+    const b = added.find(b => b.n === a.n && b.t === a.t && b.v === a.v && b.d < a.d); if (b) { removed.splice(removed.indexOf(a), 1); added.splice(added.indexOf(b), 1); }
+  }
+  const left = new Set(added), rest = removed.filter(a => { const b = id(a) && [...left].find(b => id(b) === id(a)); if (b) pair(a, b); return !b; });
   for (const a of rest) {
     const b = [...left].filter(b => b.n === a.n && !id(b)).sort((x, y) => Math.abs(x.t - a.t) - Math.abs(y.t - a.t))[0];
     b ? pair(a, b) : ops.push([a, null]);
   }
   for (const b of left) ops.push([null, b]);
   if (drum && [...removed, ...added].some(n => n.n < 36 || n.n > 51)) return 'Only the 16 main pads can be changed live';
-  if ([...removed, ...added].some(n => n.t < start - 1e-9 && n.t > start - (start ? 1e-3 : .05))) return EARLY;
-  if ([...removed, ...added].some(n => n.t < start - 1e-9 || n.t >= end - EPS)) return 'Only notes inside the loop can be changed live';
-  // A step press or hold works on every hit the pad has in that step.
-  const cell = n => n.n + '/' + cellOf(n), gone = new Set(ops.filter(([a, b]) => a && b?.n !== a.n).map(([a]) => a));
-  if (removed.some(n => { const all = before.filter(o => cell(o) === cell(n)); return all.length > 1 && !all.every(o => gone.has(o)); }))
-    return drum ? 'Two hits on one pad in the same step can’t be changed live, only deleted together' : 'The same pitch twice in one step can’t be changed live';
-  if (added.some(n => now.some(o => o !== n && cell(o) === cell(n)))) return drum ? 'Two hits on one pad can’t be put in the same step live' + finer() : 'The same pitch can’t be put in one step twice live' + finer();
-  if (drum && ops.some(([a, b]) => a?.x && b && a.n !== b.n)) return 'That hit has recorded pressure, which would be lost on another pad';
-  return ops.length > 256 ? 'That’s too many notes at once' : ops.map(o => o.map(out));
+  const early = n => n && n.t < start - 1e-9 && n.t > start - (start ? 1e-3 : .05), emptied = n => drum && !now.some(o => o.n === n.n); // all hits of a pad can go at once, also those
+  if (ops.some(([a, b]) => early(b) || early(a) && (b || !emptied(a)))) return EARLY;
+  if ([...removed, ...added].some(n => n.t < start - 1e-9 && !early(n) || n.t >= end - EPS)) return 'Only notes inside the loop can be changed live';
+  // A step press or hold works on every hit the pad has in that step. So those go together, and what stays of them is made again.
+  const cell = n => n.n + '/' + cellOf(n), crowds = new Map(), stirred = new Set(removed.map(cell));
+  for (const n of before) if (stirred.has(cell(n))) crowds.set(cell(n), [...(crowds.get(cell(n)) || []), n]);
+  for (const n of [...crowds.values()].filter(l => l.length > 1).flat()) {
+    const i = ops.findIndex(([a]) => a === n), b = i < 0 ? now.find(o => same(o) === same(n)) : ops[i][1];
+    if (b && n.x && !bare) return 'Two notes share a step there, and one has recorded pressure or bend, which would be lost';
+    if (i >= 0) ops.splice(i, 1);
+    ops.push([n, null]); if (b) ops.push([null, b]);
+  }
+  if (ops.some(([, b]) => b && now.some(o => o !== b && cell(o) === cell(b)))) return drum ? 'Two hits on one pad can’t be put in the same step live' + finer() : 'The same pitch can’t be put in one step twice live' + finer();
+  if (!bare && drum && ops.some(([a, b]) => a?.x && b && a.n !== b.n)) return 'That hit has recorded pressure, which would be lost on another pad';
+  return ops.length > 256 ? `That’s ${ops.length} notes at once, and live it can be up to 256` : ops.map(o => o.map(out));
 }
+// Undo brings back values as they were drawn; where the Move already has them to within a knob's step, there is nothing to do.
+function tune(c) {
+  const free = new Set(onMove);
+  for (const n of c.notes) { const m = [...free].find(m => same(m) === same(n)) || [...free].find(m => near(n, m)); if (m) { free.delete(m); n.t = m.t; n.d = m.d; n.v = m.v; } }
+}
+// Notes can only be changed inside the loop. One that gets shorter does so after them, so until then they have all of it.
+const shrinks = (c, was) => c.loopStart >= was.loopStart && c.loopEnd <= was.loopEnd;
+const within = (c, was) => { const l = shrinks(c, was) ? was : c; return { start: l.loopStart, end: l.loopEnd }; };
 function sendSteps() {
   if (!stepping || !cur) return;
   const c = clip(), fresh = c.blank, o = fresh ? { loopStart: 0, loopEnd: bar() } : JSON.parse(orig[cur[0]][cur[1]]);
   const back = why => {
     c.notes = copy(onMove); c.loopStart = o.loopStart; c.loopEnd = o.loopEnd; sel.clear(); fields(); layout(); banner(why, true); drawClips(); draw();
     if (!tp.link) lastV = 100;
-    // The refused change must not stay behind as an undo step that does nothing.
-    const idle = u => { const b = JSON.parse(u.data); return b && b.loopStart === c.loopStart && b.loopEnd === c.loopEnd && keys(b.notes) === keys(c.notes); };
-    for (const l of [undo, redo]) while (l.length && idle(l[l.length - 1])) l.pop();
+    dropIdle();
   };
+  // What was refused, or changed nothing, must not stay behind as an undo step that does nothing.
+  const idle = u => { const b = JSON.parse(u.data); return b && b.loopStart === c.loopStart && b.loopEnd === c.loopEnd && keys(b.notes) === keys(c.notes); };
+  const dropIdle = () => { for (const l of [undo, redo]) while (l.length && !l[l.length - 1].gone && !l[l.length - 1].double && idle(l[l.length - 1])) l.pop(); };
   const moved = c.loopStart !== o.loopStart || c.loopEnd !== o.loopEnd, on = (t, grid) => Math.abs(t / grid - Math.round(t / grid)) < EPS;
   if (moved && !tp.link) return back('Changing the loop live needs the Editor Link module, loaded in a Master FX slot of this set.');
   if (moved && !((c.loopStart === o.loopStart || on(c.loopStart, bar())) && on(c.loopEnd, S16) && c.loopStart < c.loopEnd && c.loopEnd <= 16 * bar() + EPS)) return back('Live, a loop has to start on a bar line and end on a 1/16 step, and can’t go past bar 16.');
   const known = new Set(onMove.map(same));
   for (const n of c.notes) if (n.t < c.loopEnd - EPS && n.t + n.d > c.loopEnd && !known.has(same(n))) n.d = c.loopEnd - n.t;
-  // Undo brings back values as they were drawn; where the Move already has them to within a knob's step, there is nothing to do.
-  const free = new Set(onMove);
-  for (const n of c.notes) { const m = [...free].find(m => same(m) === same(n)) || [...free].find(m => near(n, m)); if (m) { free.delete(m); n.t = m.t; n.d = m.d; n.v = m.v; } }
+  tune(c);
   // Pressing a step adds or removes, whichever it is, so with the module every note is looked up on the Move first.
   const hits = keys(onMove) === keys(c.notes) ? [] : drum && !tp.link ? stepDiff(onMove, c.notes) : null;
-  if (hits && !hits.length && !moved) { if (!fresh) orig[cur[0]][cur[1]] = JSON.stringify(c); return; } // as on the Move
-  const ops = hits || (tp.link ? noteDiff(onMove, c.notes) : 'That needs the Editor Link module, loaded in a Master FX slot of this set');
+  if (hits && !hits.length && !moved) { dropIdle(); if (!fresh) orig[cur[0]][cur[1]] = JSON.stringify(c); return; } // as on the Move
+  const ops = hits || (tp.link ? noteDiff(onMove, c.notes, within(c, o)) : 'That needs the Editor Link module, loaded in a Master FX slot of this set');
   if (typeof ops === 'string') return back(ops + '.');
   if (tp.steps !== 'ok') return back('Not changed. ' + (BLOCKED[tp.steps] || (() => 'Still connecting to the Move'))() + ', then try again.');
   markSent(c); banner('');
-  // Notes can only be changed inside the loop: a loop that shrinks does so last.
-  const notes = ops.length && { [hits ? 'hits' : 'ops']: ops }, loop = moved && { loop: [c.loopStart, c.loopEnd] }, shrinks = c.loopStart >= o.loopStart && c.loopEnd <= o.loopEnd;
-  for (const what of shrinks || fresh ? [notes, loop] : [loop, notes]) if (what) post(what);
+  const notes = ops.length && { [hits ? 'hits' : 'ops']: ops, ...(bare && { bare }) }, loop = moved && { loop: [c.loopStart, c.loopEnd] };
+  for (const what of fresh && notes ? [{ ...notes, ...loop }] : shrinks(c, o) ? [notes, loop] : [loop, notes]) if (what) post(what);
 }
 function markSent(c) { // these notes are on their way to the Move, so they aren't unsaved
   if (c.blank) { delete c.blank; clips[cur[0]][cur[1]] = c; blank = null; }
@@ -842,7 +1021,7 @@ function post(what) {
 function act(what, at = cur || [0, 0], more) {
   const press = { id: ++pressId, act: what, track: at[0], slot: at[1], ...more };
   const result = new Promise(done => waits.set(press.id, done));
-  sending = sending.then(() => api('/api/live', { press })).catch(() => { waits.get(press.id)?.('off'); waits.delete(press.id); });
+  sending = sending.then(() => api('/api/live', { press })).catch(e => { waits.get(press.id)?.(e.message || 'off'); waits.delete(press.id); });
   transport(); return result;
 }
 // The Move does these itself. What it made shows up through the module.
@@ -872,6 +1051,7 @@ addEventListener('focus', () => { if (stepping) watchClip().catch(() => {}); });
 // ---- drawing
 function draw() {
   if (!cur) return;
+  if (!$('toolsPanel').hidden) toolsFor();
   const cv = $('cv'), v = $('scroll'), W = v.clientWidth, H = v.clientHeight, dpr = devicePixelRatio || 1;
   if (!W) return;
   cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
@@ -895,11 +1075,12 @@ function draw() {
     g.strokeStyle = inBar ? '#62666d' : beat ? '#41454b' : '#303338'; g.beginPath(); g.moveTo(x, inBar ? 4 : RULER); g.lineTo(x, H); g.stroke();
     if (inBar) { g.fillStyle = '#9b9fa5'; g.fillText(Math.round(t / bar()) + 1, x + 4, 10); }
   }
-  g.save(); g.beginPath(); g.rect(KEY, RULER, W - KEY, bottom - RULER); g.clip();
+  const quiet_ = drum ? padMutes(cur[0]) : new Set();
+  g.save(); g.beginPath(); g.rect(KEY, RULER, W - KEY, bottom - RULER); g.clip(); drawBehind(g, X, Y, W, bottom, z);
   for (const n of c.notes) {
     const x = X(n.t), y = Y(rowOf.get(n.n)), w = Math.max(3, n.d * z - 1);
     if (x > W || x + w < KEY) continue;
-    g.globalAlpha = (n.t >= c.loopEnd - EPS || n.t + n.d <= c.loopStart + EPS ? .3 : 1) * (.45 + .55 * n.v / 127);
+    g.globalAlpha = (quiet_.has(n.n) ? .4 : 1) * (n.t >= c.loopEnd - EPS || n.t + n.d <= c.loopStart + EPS ? .3 : 1) * (.45 + .55 * n.v / 127);
     g.fillStyle = color; g.fillRect(x, y, w, rh - 1); g.globalAlpha = 1;
     if (hot.has(n)) { g.fillStyle = 'rgba(255,255,255,.6)'; g.fillRect(x, y, w, rh - 1); }
     if (sel.has(n) || hot.has(n)) { g.strokeStyle = '#fff'; g.lineWidth = 2; g.strokeRect(x + 1, y + 1, Math.max(1, w - 2), rh - 3); g.lineWidth = 1; }
@@ -908,7 +1089,7 @@ function draw() {
   g.restore();
   g.fillStyle = '#17181a'; g.fillRect(KEY, bottom, W, VEL); g.strokeStyle = '#4a4e55'; g.beginPath(); g.moveTo(0, bottom + .5); g.lineTo(W, bottom + .5); g.stroke();
   g.save(); g.beginPath(); g.rect(KEY, bottom, W, VEL); g.clip();
-  for (const n of c.notes) { const h = n.v / 127 * (VEL - 14), x = X(n.t); g.fillStyle = sel.has(n) ? '#fff' : color; g.fillRect(x, H - 4 - h, 3, h); g.fillRect(x - 1, H - 4 - h, 7, 3); }
+  if (lane !== 'Velocity') drawLane(g, X, W, H, color); else for (const n of c.notes) { const h = n.v / 127 * (VEL - 14), x = X(n.t); g.fillStyle = sel.has(n) ? '#fff' : color; g.fillRect(x, H - 4 - h, 3, h); g.fillRect(x - 1, H - 4 - h, 7, 3); }
   for (const n of hot) { const h = n.v / 127 * (VEL - 14), x = X(n.t); g.fillStyle = '#fff'; g.fillRect(x - 1, H - 4 - h, 5, h); g.fillRect(x - 4, H - 5 - h, 11, 5); }
   g.restore();
   g.fillStyle = 'rgba(12,13,14,.55)';
@@ -916,25 +1097,86 @@ function draw() {
   if (a > KEY) g.fillRect(KEY, 0, a - KEY, H); if (b < W) g.fillRect(b, 0, W - b, H);
   g.fillStyle = color; if (b > a) g.fillRect(a, 0, b - a, 3);
   g.fillStyle = '#202225'; g.fillRect(0, 0, KEY, H);
+  const alone = drum && soloed(cur[0], quiet_); // names first: they never run into M and S
   g.save(); g.beginPath(); g.rect(0, RULER, KEY - 4, bottom - RULER); g.clip();
   const used = new Set(c.notes.map(n => n.n)); // notes outside the scale get their name when the clip has them
   rows.forEach((r, i) => {
     const y = Y(i); if (y < -rh || y > bottom || !(drum || r.fits || used.has(r.n))) return;
-    g.fillStyle = drum ? '#c9cbce' : !r.fits ? '#85898f' : r.n % 12 === set.rootNote ? '#fff' : '#c9cbce'; g.fillText(r.name, 8, y + rh / 2);
+    if (heard === r.n) { g.fillStyle = '#41454b'; g.fillRect(0, y, KEY, rh - 1); }
+    if (drum && main(r.n)) for (const [k, on, on_] of [['M', quiet_.has(r.n) && alone === null, '#f0a03c'], ['S', alone === r.n, '#5fb8e6']]) {
+      const x = KEY - (k === 'M' ? 43 : 23); g.fillStyle = on ? on_ : '#2c2f33'; g.fillRect(x, y + 3, 17, rh - 7); g.fillStyle = on ? '#17181a' : '#8b9096'; g.fillText(k, x + (k === 'M' ? 4 : 5), y + rh / 2);
+    }
+    g.fillStyle = drum ? quiet_.has(r.n) ? '#6d7177' : '#c9cbce' : !r.fits ? '#85898f' : r.n % 12 === set.rootNote ? '#fff' : '#c9cbce'; g.fillText(r.name, 8, y + rh / 2);
   });
   g.restore();
-  g.fillStyle = '#9b9fa5'; g.fillText('Velocity', 8, bottom + 14);
+  if ($('lane').hidden) { g.fillStyle = '#9b9fa5'; g.fillText('Velocity', 8, bottom + 14); }
   if (hot.size) { // which ones, as they can be scrolled out of view
     const vs = [...hot].map(n => Math.round(n.v)), lo = Math.min(...vs), hi = Math.max(...vs), names = [...hot].sort((a, b) => a.n - b.n).map(n => rows[rowOf.get(n.n)]?.name).join(', ');
-    g.fillStyle = '#fff'; g.fillText(g.measureText(names).width > KEY - 12 ? `${hot.size} notes` : names, 8, bottom + 36); g.fillText(lo === hi ? lo : `${lo}–${hi}`, 8, bottom + 54);
+    g.fillStyle = '#fff'; g.fillText(g.measureText(names).width > KEY - 12 ? `${hot.size} notes` : names, 8, bottom + 36); g.fillText((lo === hi ? lo : `${lo}–${hi}`) + (drag?.from && drag.k !== 1 ? `  (${Math.round(drag.k * 100)}%)` : ''), 8, bottom + 54);
   }
+}
+
+// ---- the track behind: its notes at their own pitch or pad, or if one track has drums and the other doesn't, just when they start
+let behind = null;
+function behindClip() {
+  if (behind === null || behind === cur[0]) return null;
+  const t = clips[behind], now = live() ? tp.now[behind] : null;
+  return t && (t[now]?.notes ? t[now] : t[cur[1]]?.notes ? t[cur[1]] : t.find(c => c?.notes)) || null;
+}
+function listBehind() {
+  const o = [new Option('Nothing', '')]; set.tracks.forEach((t, i) => { if (t.kind === 'midi' && i !== cur?.[0] && clips[i].some(c => c?.notes)) o.push(new Option(trackName(i), i)); });
+  if (behind !== null && !o.some(x => x.value === String(behind)) && behind !== cur?.[0]) behind = null;
+  $('behind').replaceChildren(...o); $('behind').value = behind === null || behind === cur?.[0] ? '' : behind; $('behind').disabled = o.length < 2;
+}
+function drawBehind(g, X, Y, W, bottom, z) {
+  const b = behindClip(), c = clip(); if (!b) return;
+  const len = b.loopEnd - b.loopStart, alike = drum === !!set.tracks[behind].pads, color = COLORS[behind % 4]; // both loops start together, and the shorter one repeats
+  g.fillStyle = color;
+  for (let from = c.loopStart; from < c.loopEnd - EPS; from += len) for (const n of b.notes) {
+    if (n.t < b.loopStart - EPS || n.t >= b.loopEnd - EPS) continue;
+    const t = from + n.t - b.loopStart, x = X(t), w = Math.max(3, Math.min(n.d, c.loopEnd - t) * z - 1); if (t >= c.loopEnd - EPS || x > W || x + w < KEY) continue;
+    const row = rowOf.get(n.n); if (alike && row === undefined) continue;
+    g.globalAlpha = alike ? .3 : .16; if (alike) g.fillRect(x, Y(row), w, rh - 1); else g.fillRect(x, RULER, Math.min(w, 6), bottom - RULER);
+  }
+  g.globalAlpha = 1;
+}
+// ---- the lane at the bottom: velocity, or what was played or recorded along with the notes. That comes from the last save and can only be looked at.
+let lane = 'Velocity';
+const played = () => cur && set.played?.[cur.join()];
+function lanes() {
+  const p = played(), kinds = new Set(Object.values(p?.notes || {}).flatMap(Object.keys)), names = ['Velocity', ...['Pressure', 'PitchBend'].filter(k => kinds.has(k)), ...(p?.lanes || []).map((_, i) => 'lane' + i)];
+  const label = k => k === 'PitchBend' ? 'Pitch bend' : k.startsWith('lane') ? (l => (l.pad != null ? `${l.pad - 35} ` : '') + l.name)(p.lanes[+k.slice(4)]) : k;
+  if (!names.includes(lane)) lane = 'Velocity';
+  $('lane').replaceChildren(...names.map(k => new Option(label(k), k))); $('lane').value = lane; $('lane').hidden = names.length < 2; $('lane').style.maxWidth = KEY - 10 + 'px';
+}
+function drawLane(g, X, W, H, color) {
+  const p = played(), base = H - 5, tall = VEL - 14, c = clip(); if (!p) return;
+  const curve = (points, x, y, end) => { // each value holds or leads to the next
+    g.beginPath(); points.forEach(([t, v], i) => i ? g.lineTo(x(t), y(v)) : g.moveTo(x(t), y(v))); if (points.length) g.lineTo(end, y(points[points.length - 1][1])); g.stroke();
+  };
+  g.strokeStyle = color; g.lineWidth = 1.5; g.fillStyle = '#9b9fa5';
+  if (lane.startsWith('lane')) {
+    const { points } = p.lanes[+lane.slice(4)], vs = points.map(q => q[1]), lo = Math.min(...vs), hi = Math.max(...vs), say = v => +v.toPrecision(3);
+    if (points.length) { curve(points, X, v => base - (hi > lo ? (v - lo) / (hi - lo) : .5) * tall, X(Math.max(c.loopEnd, points[points.length - 1][0]))); g.fillText(say(hi), KEY + 4, H - VEL + 9); if (hi > lo) g.fillText(say(lo), KEY + 4, H - 8); }
+  } else {
+    const bend = lane === 'PitchBend', file = set.tracks[cur[0]].slots[cur[1]]?.notes || [], known = new Map(file.map(n => [same(n), n.src]));
+    const top = bend ? Math.max(1024, ...Object.values(p.notes).flatMap(n => (n.PitchBend || []).map(q => Math.abs(q[1])))) : 127, y = v => bend ? base - tall / 2 - v / top * tall / 2 : base - v / top * tall;
+    if (bend) { g.globalAlpha = .4; g.beginPath(); g.moveTo(KEY, y(0)); g.lineTo(W, y(0)); g.stroke(); g.globalAlpha = 1; }
+    for (const n of c.notes) { const q = p.notes[n.src ?? known.get(same(n))]?.[lane]; if (q?.length) curve(q, t => X(n.t + Math.min(t, n.d)), y, X(n.t + n.d)); }
+  }
+  g.lineWidth = 1;
 }
 
 // ---- pointer
 function at(e) {
   const v = $('scroll'), r = v.getBoundingClientRect(), vx = e.clientX - r.left, vy = e.clientY - r.top;
   const x = vx + v.scrollLeft, y = vy + v.scrollTop, t = (x - KEY) / +$('zoom').value;
-  return { vx, vy, x, y, t, row: Math.floor((y - RULER) / rh), vel: vy > v.clientHeight - VEL, grid: vx > KEY && vy > RULER && vx < v.clientWidth && vy < v.clientHeight };
+  return { vx, vy, x, y, t, row: Math.floor((y - RULER) / rh), vel: vy > v.clientHeight - VEL, name: vx <= KEY && vy > RULER && vy < v.clientHeight - VEL && onName(vx, Math.floor((y - RULER) / rh)), grid: vx > KEY && vy > RULER && vx < v.clientWidth && vy < v.clientHeight };
+}
+// What is under the pointer on the left: a name, M or S.
+function onName(x, row) {
+  const r = rows[row]; if (!r || !(drum || r.fits || clip()?.notes.some(n => n.n === r.n))) return '';
+  return drum && main(r.n) && x >= KEY - 43 && x < KEY - 5 ? (x < KEY - 25 ? 'M' : 'S') : 'name';
 }
 function hit(p) {
   const z = +$('zoom').value;
@@ -950,27 +1192,44 @@ function velocityAt(p) {
   const near = clip().notes.filter(n => Math.abs((n.t - p.t) * +$('zoom').value) < 6), some = near.filter(n => sel.has(n));
   return some.length ? some : near;
 }
+// At one of several selected notes it changes them all, each in proportion.
+function together(p) {
+  const near = velocityAt(p), all = [...sel].filter(n => clip().notes.includes(n) && inLoop(n));
+  return all.length > 1 && near.some(n => all.includes(n)) ? all : null;
+}
 let mouse = null, hot = new Set(); // where the pointer is, and the notes that are highlighted for it
 function pointed() {
   const p = cur && mouse && at(mouse);
-  return new Set(p && (drag ? drag.kind === 'vel' : p.vel && p.grid) ? velocityAt(p) : []);
+  if (!p || lane !== 'Velocity' || !(drag ? drag.kind === 'vel' : p.vel && p.grid)) return new Set();
+  return new Set(drag ? drag.from?.keys() || velocityAt(p) : together(p) || velocityAt(p));
 }
 function hovered(e) {
   mouse = e && { clientX: e.clientX, clientY: e.clientY };
   const now = pointed(); if (now.size !== hot.size || [...now].some(n => !hot.has(n))) draw();
 }
 const drawn = (p, free) => ({ src: null, n: rows[p.row].n, t: free ? p.t : snap(p.t, x => Math.floor(x + EPS)), d: step(), v: lastV, x: false });
+const level = p => ($('scroll').clientHeight - 4 - p.vy) / (VEL - 14) * 127;
 function setVel(p) {
-  const val = Math.max(1, Math.min(127, Math.round(($('scroll').clientHeight - 4 - p.vy) / (VEL - 14) * 127)));
+  if (drag.from) { // the note that was grabbed follows the pointer, the others keep their proportion to it
+    drag.k = Math.max(0, drag.held + level(p) - drag.y) / drag.held; return Notes.scale(drag.from, drag.k);
+  }
+  const val = Math.max(1, Math.min(127, Math.round(level(p))));
   for (const n of velocityAt(p)) { n.v = val; lastV = val; }
 }
 $('scroll').addEventListener('pointerdown', e => {
   if (e.button || !cur || busy) return;
-  const p = at(e); mouse = { clientX: e.clientX, clientY: e.clientY }; if (!p.grid) return;
+  const p = at(e); mouse = { clientX: e.clientX, clientY: e.clientY };
+  if (p.name) { const k = p.name, n = rows[p.row].n; return k === 'name' ? hear(n) : mutePad(n, k === 'S'); }
+  if (!p.grid) return;
+  if (p.vel && lane !== 'Velocity') { banner('This was played or recorded on the Move. It can only be looked at here.'); refusal = 'lane'; return; }
   if (locked()) return banner(whyLocked(), true);
   $('scroll').setPointerCapture(e.pointerId);
   const before = snapshot();
-  if (p.vel) { drag = { kind: 'vel', before }; setVel(p); return draw(); }
+  if (p.vel) {
+    const all = together(p), y = level(p), off = n => Math.abs(n.v - y); drag = { kind: 'vel', before };
+    if (all) Object.assign(drag, { y, held: velocityAt(p).filter(n => all.includes(n)).reduce((a, b) => off(b) < off(a) ? b : a).v, from: new Map(all.map(n => [n, { ...n }])) });
+    setVel(p); return draw();
+  }
   const h = hit(p);
   if (h) {
     if (e.shiftKey) { sel.has(h.n) ? sel.delete(h.n) : sel.add(h.n); return draw(); }
@@ -989,7 +1248,7 @@ $('scroll').addEventListener('pointermove', e => {
   if (!cur) return;
   const p = at(e);
   hovered(e);
-  if (!drag) { const h = p.grid && !p.vel && hit(p); $('scroll').style.cursor = h ? (h.edge ? 'ew-resize' : 'grab') : hot.size ? 'ns-resize' : p.grid ? 'crosshair' : 'default'; return; }
+  if (!drag) { const h = p.grid && !p.vel && hit(p); $('scroll').style.cursor = h ? (h.edge ? 'ew-resize' : 'grab') : hot.size ? 'ns-resize' : p.grid ? 'crosshair' : p.name ? 'pointer' : 'default'; $('scroll').title = p.name === 'M' ? 'Mute this pad' : p.name === 'S' ? 'Solo: mute the other pads' : ''; return; }
   if (drag.kind === 'vel') setVel(p);
   else if (drag.kind === 'box') { drag.x = p.x; drag.y = p.y; }
   else {
@@ -1070,8 +1329,10 @@ addEventListener('keydown', e => {
   if (k === ' ' && !m && set?.open && (e.target.tagName !== 'BUTTON' || e.target === $('play') || e.target === $('halt'))) { done(); if (!e.repeat) transportTo(!tp.playing); return; }
   if (placing && k === 'escape') { done(); return putDown(); }
   if (!cur || busy || drag) return;
-  if (m && k === 'c' && !e.shiftKey && !String(getSelection())) { done(); pickUp(cur); }
-  else if (m && k === 'v' && !e.shiftKey) { done(); if (!e.repeat) paste(cur); }
+  if (m && k === 'c' && !e.shiftKey && !String(getSelection())) { done(); sel.size ? copyNotes() : pickUp(cur); }
+  else if (m && k === 'x' && !e.shiftKey && sel.size) { done(); copyNotes(); remove(new Set(sel)); }
+  else if (m && k === 'v' && !e.shiftKey) { done(); if (!e.repeat) shelf ? pasteNotes() : paste(cur); }
+  else if (m && k === 'd') { done(); if (!e.repeat) repeatNotes(); }
   else if (m && k === 'z') { done(); e.shiftKey ? step_(redo, undo) : step_(undo, redo); }
   else if (m && k === 'a') { done(); sel = new Set(clip().notes); draw(); }
   else if (!m && (k === 'delete' || k === 'backspace')) { done(); remove(new Set(sel)); }

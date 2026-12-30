@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """move-browser-editor. Runs on this computer and talks to the Move over SSH."""
-import argparse, atexit, hashlib, json, re, shlex, shutil, subprocess, tempfile, threading, time
+import argparse, atexit, hashlib, json, re, shlex, shutil, subprocess, tarfile, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -10,9 +10,38 @@ from urllib.parse import parse_qs
 HERE = Path(__file__).resolve().parent
 ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 NAME = re.compile(r'(?!\.)[^/\\:*?"<>|\x00-\x1f\x7f]{1,60}')
-ACTS = ("go", "stop", "empty", "delete", "undelete", "paste", "unpaste", "play", "halt", "open")
+ACTS = ("go", "stop", "empty", "delete", "undelete", "paste", "unpaste", "play", "halt", "open", "copyset")  # dropset only through Move.drop
 BACKUP = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}\.abl")
 LONGEST = 16 * 4 * 99  # beats: more than 16 bars in any time signature
+PAGE = {"/app.js": "text/javascript", "/notes.js": "text/javascript", "/tools.js": "text/javascript"}
+
+
+def setting(act, v):
+    """The value of an act that has one, checked."""
+    def number(x, lo, hi):
+        if not lo <= song._num(x, "value") <= hi:
+            raise song.EditError("Invalid value")
+        return x
+    if act in ("column", "mute", "solo"):
+        return bool(v)
+    if act == "volume":
+        return number(v, -70, 6)
+    if act == "tempo":
+        return round(number(v, 20, 999), 1)
+    if act == "groove":
+        return round(number(v, 0, 130))
+    if act == "pads":
+        if not v or len(v) > 16 or any(len(x) != 2 or x[0] not in range(36, 52) for x in v):
+            raise song.EditError("Invalid pads")
+        return [[p, bool(on)] for p, on in v]
+    if act == "hear":
+        return [int(number(v[0], 0, 127)), int(number(v[1], 1, 127))]
+    if act == "key":
+        root, scale, index = v
+        if not isinstance(scale, str) or not 0 < len(scale) < 24:
+            raise song.EditError("Invalid scale")
+        return [int(number(root, 0, 11)), scale, int(number(index, 0, 99))]
+    raise song.EditError("Invalid action")
 
 
 class MoveError(Exception):
@@ -129,6 +158,26 @@ class Move:
                 raise MoveError(r["error"])
         return {"name": name}
 
+    def keep(self, set_id):
+        """Before a set is deleted: all of its folder, in one file on this computer."""
+        info = self.find(set_id)
+        if info["open"]:
+            raise MoveError("This set is open on the Move. Open another one first.")
+        if info["cloud"] not in (None, "notSynced"):
+            raise MoveError("This set is synced with Ableton Cloud. Delete it on the Move or in Move Manager instead.")
+        data, want = self.call("pack", set_id, info["name"]), self.call("read", set_id, info["name"])
+        self._backup(set_id, want)
+        f = self.backups / set_id / ("%s-%s.tar" % (time.strftime("%Y%m%d-%H%M%S"), sha(data)[:8]))
+        f.write_bytes(data)
+        try:
+            with tarfile.open(f) as t:
+                ok = t.extractfile("%s/Song.abl" % info["name"]).read() == want
+        except (tarfile.TarError, KeyError, AttributeError):
+            ok = False
+        if not ok:
+            raise MoveError("The backup could not be verified. Nothing was deleted.")
+        return {"backup": str(f)}
+
     def restore(self, set_id, name):
         if not BACKUP.fullmatch(name) or name not in self.list_backups(set_id):
             raise MoveError("No such backup.")
@@ -220,25 +269,35 @@ class Live:
             if c["track"] not in (0, 1, 2, 3) or c["slot"] not in range(8):
                 raise song.EditError("Invalid clip")
             return {"track": c["track"], "slot": c["slot"]}
-        if "press" in body:
+
+        def loop(p):
+            start, end = (song._num(t, "loop") for t in p["loop"])
+            if not 0 <= start < end <= LONGEST:
+                raise song.EditError("Invalid loop")
+            return [start, end]
+        if "cancel" in body:
+            msg = {"cancel": True}
+        elif "press" in body:
             p = body["press"]
             if not isinstance(p["id"], int):
                 raise song.EditError("Invalid change")
             msg = {**clip(p), "id": p["id"]}
             if "act" in p:
-                if p["act"] not in ACTS or p["act"] == "open" and not ID.fullmatch(p["set"]):
+                about = p["act"] in ("open", "copyset", "dropset")
+                if about and not ID.fullmatch(p["set"]):
                     raise song.EditError("Invalid action")
-                msg.update(act=p["act"], **({"set": p["set"]} if p["act"] == "open" else {}))
+                if p["act"] == "dropset":
+                    self.move.keep(p["set"])
+                elif p["act"] not in ACTS:
+                    msg["value"] = setting(p["act"], p.get("value"))
+                msg.update(act=p["act"], **({"set": p["set"]} if about else {}))
                 if p["act"] == "paste":
                     track, slot = p["from"]
                     msg["from"] = list(clip({"track": track, "slot": slot}).values())
                     if msg["from"] == [msg["track"], msg["slot"]]:
                         raise song.EditError("Invalid clip")
-            elif "loop" in p:
-                start, end = (song._num(t, "loop") for t in p["loop"])
-                if not 0 <= start < end <= LONGEST:
-                    raise song.EditError("Invalid loop")
-                msg["loop"] = [start, end]
+            elif "loop" in p and "ops" not in p:
+                msg["loop"] = loop(p)
             elif "undouble" in p:
                 end = song._num(p["undouble"], "loop")
                 if not 0 < end <= LONGEST:
@@ -246,17 +305,27 @@ class Live:
                 msg["undouble"] = end
             elif "double" in p or "dup" in p:
                 msg["double" if "double" in p else "dup"] = True
-            elif "ops" in p:
-                for op in p["ops"]:
-                    if len(op) != 2 or not any(op):
+            elif "ops" in p or "rewind" in p:
+                def check(n, least):
+                    pitch, t, d, v = (song._num(x, "note") for x in n)
+                    if pitch not in range(128) or not least <= t < LONGEST or not 0 < d <= LONGEST or not 0 < v <= 127:
+                        raise song.EditError("Invalid note")
+                if "rewind" in p:
+                    notes, ends = p["rewind"]
+                    for n in notes:
+                        check(n, -1)
+                    if len(notes) > 1024:
                         raise song.EditError("Invalid change")
-                    for n in filter(None, op):
-                        pitch, t, d, v = (song._num(x, "note") for x in n)
-                        if pitch not in range(128) or not 0 <= t < LONGEST or not 0 < d <= LONGEST or not 0 < v <= 127:
-                            raise song.EditError("Invalid note")
-                if not 0 < len(p["ops"]) <= 256:
-                    raise song.EditError("Invalid change")
-                msg["ops"] = p["ops"]
+                    msg["rewind"] = [notes, loop({"loop": ends})]
+                if "ops" in p:
+                    for op in p["ops"]:
+                        if len(op) != 2 or not any(op):
+                            raise song.EditError("Invalid change")
+                        for n in filter(None, op):
+                            check(n, 0)
+                    if not 0 < len(p["ops"]) <= 256:
+                        raise song.EditError("Invalid change")
+                    msg.update(ops=p["ops"], **({"loop": loop(p)} if "loop" in p else {}), **({"bare": True} if p.get("bare") else {}))
             else:
                 if not 0 < len(p["hits"]) <= 256 or any(
                         len(h) != 2 or h[0] not in range(36, 52) or not 0 <= song._num(h[1], "step") < LONGEST for h in p["hits"]):
@@ -271,8 +340,9 @@ class Live:
             if "press" in msg and not (self.proc and self.proc.poll() is None):
                 raise MoveError("Not connected to the Move.")
 
+
 def page_version():
-    return sha(b"".join((HERE / "static" / n).read_bytes() for n in ("index.html", "app.js")))[:12]
+    return sha(b"".join((HERE / "static" / n).read_bytes() for n in ("index.html", *(f[1:] for f in PAGE))))[:12]
 
 
 def handler(move, live, port):
@@ -309,8 +379,8 @@ def handler(move, live, port):
         def _get(self):
             if self.path == "/":
                 return self.send(200, (HERE / "static/index.html").read_bytes().replace(b"{{version}}", page_version().encode()), "text/html; charset=utf-8")
-            if self.path == "/app.js":
-                return self.send(200, (HERE / "static/app.js").read_bytes(), "text/javascript; charset=utf-8")
+            if self.path in PAGE:
+                return self.send(200, (HERE / "static" / self.path[1:]).read_bytes(), PAGE[self.path] + "; charset=utf-8")
             if self.path == "/api/sets":
                 return self.send(200, move.sets())
             if self.path.partition("?")[0] == "/api/live":
@@ -360,7 +430,7 @@ def handler(move, live, port):
             if self.path == "/api/live":
                 if body.get("watch"):
                     live.owner = body.get("client")
-                elif live.owner != body.get("client") and "press" not in body:
+                elif live.owner != body.get("client") and "press" not in body and "cancel" not in body:
                     return self.send(200, {})  # another tab is in control
                 live.steps(body)
                 return self.send(200, {})

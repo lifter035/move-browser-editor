@@ -1,5 +1,5 @@
 """Reading and editing Song.abl documents. No I/O."""
-import copy, json, math
+import copy, json, math, re
 from urllib.parse import unquote
 
 
@@ -42,17 +42,46 @@ def drum_pads(track):
             note = (chain.get("drumZoneSettings") or {}).get("receivingNote")
             if note is None:
                 continue
-            pads.append({"note": note, "name": chain.get("name") or _sound(chain.get("devices"))})
+            pads.append({"note": note, "name": chain.get("name") or _sound(chain.get("devices")),
+                         "muted": (chain.get("mixer") or {}).get("speakerOn") is False})
         return sorted(pads, key=lambda p: p["note"])
     return None
 
 
+def _parameters(devices, pad=None):
+    """{id: (name, pad)} of everything on a track that can be automated."""
+    out = {}
+    for d in devices or []:
+        for name, p in (d.get("parameters") or {}).items():
+            if isinstance(p, dict) and "id" in p:
+                out[p["id"]] = name, pad
+        for chain in d.get("chains") or []:
+            note = (chain.get("drumZoneSettings") or {}).get("receivingNote")
+            out.update(_parameters(chain.get("devices"), pad if note is None else note))
+    return out
+
+
+def _curve(points):
+    return [[p["time"], float(p["value"])] for p in points if isinstance(p.get("value"), (int, float))]
+
+
+def _played(clip, names):
+    """What was played or recorded along with a clip's notes: {"notes": {src: {Pressure or PitchBend: curve}}, "lanes":
+    [{name, pad, points}]}. A note's curves start at the note, the others at the clip's beat 0."""
+    notes = {i: {k: _curve(v) for k, v in n["automations"].items()} for i, n in enumerate(clip["notes"]) if n.get("automations")}
+    lanes = []
+    for e in clip.get("envelopes") or []:
+        name, pad = names.get(e.get("parameterId"), ("Automation", None))
+        lanes.append({"name": re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name.split("_")[-1]), "pad": pad, "points": _curve(e.get("breakpoints") or [])})
+    return {"notes": notes, "lanes": lanes}
+
+
 def summarize(doc):
     """What the browser needs. Notes carry `src`, their index in the original clip."""
-    tracks = []
-    for t in doc["tracks"]:
-        slots = []
-        for s in t["clipSlots"]:
+    tracks, played = [], {}
+    for ti, t in enumerate(doc["tracks"]):
+        slots, names = [], _parameters(t.get("devices"))
+        for si, s in enumerate(t["clipSlots"]):
             c = s.get("clip")
             if not c:
                 slots.append(None)
@@ -64,9 +93,14 @@ def summarize(doc):
                 out["notes"] = [{"src": i, "n": n["noteNumber"], "t": n["startTime"], "d": n["duration"],
                                  "v": n["velocity"], "x": bool(n.get("automations"))}
                                 for i, n in enumerate(c["notes"])]
+                more = _played(c, names)
+                if more["notes"] or more["lanes"]:
+                    played["%d,%d" % (ti, si)] = more
             slots.append(out)
-        tracks.append({"name": t.get("name", ""), "kind": t["kind"], "pads": drum_pads(t), "slots": slots})
-    return {"tempo": doc.get("tempo"), "rootNote": doc.get("rootNote"), "scale": doc.get("scale"),
+        mix = t.get("mixer") or {}
+        tracks.append({"name": t.get("name", ""), "kind": t["kind"], "pads": drum_pads(t), "slots": slots,
+                       "mix": [mix.get("speakerOn") is False, bool(mix.get("solo-cue")), mix.get("volume", 0.0)]})
+    return {"tempo": doc.get("tempo"), "rootNote": doc.get("rootNote"), "scale": doc.get("scale"), "groove": doc.get("globalGrooveAmount"), "played": played,
             "timeSignature": doc.get("timeSignature") or DEFAULT_TS, "tracks": tracks}
 
 
