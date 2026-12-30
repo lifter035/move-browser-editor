@@ -42,6 +42,8 @@ class Move:
         return sum(reversed(rows), [])
     def text(m): return m.words
     def hands(m): return m.hand
+    locked = False
+    def pressed(m, cc): return cc in m.held or cc == 49 and m.locked
     def loop_mode(m): return m.loop_on
     def shown(m): return m.sets.get(m.set), m.set
     # what it does
@@ -247,6 +249,7 @@ class T(unittest.TestCase):
     def test_refuses(self):
         m, p, _ = self.panel(); m.overtake = "1"; self.assertEqual(p.do("go", 0, 2), "module")
         m.overtake = "0"; m.held.add(49); self.assertEqual(p.do("play", 0, 0), "shift"); self.assertEqual(m.sent, [])
+        m.held.clear(); m.locked = True; self.assertEqual(p.do("play", 0, 0), "shift"); self.assertEqual(m.sent, []); m.locked = False      # by tapping it twice
 
     def test_open(self):
         for view in ("Note Mode", "Session Mode", "Set Overview"):

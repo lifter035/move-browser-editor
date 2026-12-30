@@ -24,8 +24,8 @@ class T(unittest.TestCase):
             def __init__(m):
                 m.t, m.notes, m.start, m.end = 0.0, [list(n) for n in notes], round(start * long, 6), round((start + bars) * long, 6)
                 m.sel, m.bar, m.loop_on, m.words = 40, page, loop_mode, (1, "Kit")
-                m.down, m.tapped = set(), None
-                m.held, m.shift, m.loop_held, m.hand, m.sent, m.where, m.mode, m.master, m.kit, m.past, m.slots = None, False, False, 0, [], (0, slot), mode, 0, kit, [], {slot}
+                m.down, m.tapped, m.wiping = set(), None, False
+                m.steps = {}; m.held, m.shift, m.loop_held, m.hand, m.sent, m.where, m.mode, m.master, m.kit, m.past, m.slots = None, False, False, 0, [], (0, slot), mode, 0, kit, [], {slot}; m.future = []
             # what live.py reads
             def state(m): return dict(move_ui_mode=m.mode, overtake_mode="0", shift_held="1" if m.shift else "0")
             def nap(m, s): m.t += s
@@ -37,17 +37,26 @@ class T(unittest.TestCase):
                 struct.pack_into("<BBhffff", b, 296 + track * 164 + 4 + slot * 20, 1, 1, 0, m.start, m.end, m.start, m.end)
                 return bytes(b)
             def read(m): return m.where[0], m.where[1], [list(n) for n in sorted(m.notes, key=lambda n: (n[1], n[0]))]
-            def first_bar(m): return m.bar == 0
+            def first_bar(m): return m.bar == 0 or m.shift
+            def arrows(m): return (0, 0) if m.shift else (24 * (m.bar > 0), 24)
+            locked = False
+            def pressed(m, cc): return m.shift or m.locked if cc == 49 else m.wiping
             def loop_mode(m): return m.loop_on
             loud, let_go = None, -9                                                        # a pad with a hit on every step
             def pad(m):
                 quiet = m.sel != m.loud or (m.let_go + .015) // .129 == m.t // .129 and m.t > m.let_go + .015
-                return m.sel if quiet and not m.kit else None                              # focused on the kit: no pad is lit
+                return m.sel if quiet and not m.kit and m.sel not in m.mutes else None     # focused on the kit: no pad is lit
+            mutes = ()                                                                     # muted pads look the same selected or not
+            def muted(m, p): return p in m.mutes
+            def lit(m, p): return p not in m.mutes and (p == m.pad() or m.sounding(p))
             def sounding(m, p): return p == m.loud and m.pad() != p
             def text(m): return m.words
             def hands(m): return m.hand
+            tied = False
+            def rest(m, hand):                                                             # of a note held past the end: gone once that one is changed
+                if m.tied: m.notes[:] = [n for n in m.notes if n[1] > m.start - 1e-9 or not any(h[0] == n[0] and h[1] + h[2] > m.end - 1e-9 for h in hand)]
             # what it does
-            def keep(m, what): m.past.append((what, [list(n) for n in m.notes], m.start, m.end))      # an undo step
+            def keep(m, what): m.past.append((what, [list(n) for n in m.notes], m.start, m.end)); m.future = []      # an undo step
             def say(m, w): m.words = (m.words[0] + 1, w)
             def length_shown(m): return m.words[1].startswith("Note Length")
             def cell(m, k): return [n for n in m.notes if n[0] == m.sel and k / rate - 1e-9 <= n[1] < (k + 1) / rate - 1e-9]
@@ -62,14 +71,20 @@ class T(unittest.TestCase):
             def packet(m, cin, st, d1, d2):
                 assert cin and 0 <= d1 < 128 and 0 <= d2 < 128
                 m.sent.append((st, d1, d2))
-                if st == 0x80 and d1 >= 68: m.let_go = m.t
-                if st == 0x90 and 68 <= d1 < 100: m.sel = 36 + (d1 - 68) // 8 * 4 + (d1 - 68) % 8
+                if st == 0x90 and 68 <= d1 < 100:
+                    assert m.shift or m.wiping, "that can be heard"                        # a pad on its own sounds
+                    p = 36 + (d1 - 68) // 8 * 4 + (d1 - 68) % 8
+                    if m.wiping: m.keep("notes deleted"); m.notes = [n for n in m.notes if n[0] != p]
+                    else: m.sel, m.let_go = p, m.t
+                elif st == 0xB0 and d1 == 119: m.wiping = d2 > 0
                 elif st == 0x90 and d1 == 30 and m.shift:
                     m.keep("Loop doubled"); m.notes += [[n[0], n[1] + m.end - m.start, *n[2:]] for n in m.notes if m.start <= n[1] < m.end]; m.end += m.end - m.start; m.say("Loop doubled")
                 elif st == 0x80 and m.held is None: m.down.discard(d1 - 16)
                 elif st == 0xB0 and d1 == 56 and d2:
-                    assert not m.shift
-                    what, m.notes, m.start, m.end = m.past.pop(); m.say("Undo " + what)
+                    past, future, word = (m.future, m.past, "Redo ") if m.shift else (m.past, m.future, "Undo ")
+                    if not past: return
+                    what, notes, start, end = past.pop(); future.append((what, m.notes, m.start, m.end)); m.notes, m.start, m.end = notes, start, end
+                    if m.words[1] != word + what: m.say(word + what)                       # it doesn't say the same thing twice in a row
                 elif st == 0xB0 and d1 == 60 and d2:
                     new = min(i for i in range(8) if i not in m.slots); m.slots.add(new); m.where = (0, new); m.say("Clip duplicated")
                 elif st == 0x90 and 16 <= d1 < 32 and m.loop_on:                            # steps stand for bars
@@ -77,8 +92,13 @@ class T(unittest.TestCase):
                     twice = other is None and m.tapped[2] and m.tapped[2][0] == k and m.t - m.tapped[2][1] < .3
                     m.down.add(k)
                     if other is not None or twice: m.keep("Loop"); m.start, m.end = min(k, k if other is None else other) * long, max(k, k if other is None else other) * long + long
+                elif st == 0x90 and 16 <= d1 < 32 and m.held is not None:                    # more steps, held together
+                    in_bar = m.bar % per * row + self.button(d1 - 16, rate); assert in_bar < size and not m.new and not m.dead and not m.used
+                    m.steps[d1] = m.cell(m.bar // per * size + in_bar); assert m.steps[d1], "an empty step"; m.held = sum(m.steps.values(), []); m.since = m.t
+                elif st == 0x80 and 16 <= d1 < 32 and len(m.steps) > 1:
+                    mine = m.steps.pop(d1); m.held = sum(m.steps.values(), [])
+                    if not m.used and m.t - m.since < .5: m.notes = [n for n in m.notes if not any(n is h for h in mine)]
                 elif st == 0x90 and 16 <= d1 < 32:
-                    assert m.held is None
                     in_bar = m.bar % per * row + self.button(d1 - 16, rate); assert in_bar < size
                     k = m.bar // per * size + in_bar; m.keep("Notes toggled"); m.debt = {}; m.out = {id(n) for n in m.cell(k) if n[1] + n[2] > m.end + 1e-6}
                     m.held, m.since, m.used, m.new, m.dead, m.louder = m.cell(k), m.t, False, False, False, False; m.say("Kit")
@@ -87,6 +107,7 @@ class T(unittest.TestCase):
                         if k / rate >= m.end - 1e-9: m.end = (m.bar // per + 1) * long        # outside the loop: it grows
                         if k / rate < m.start - 1e-9: m.start = m.bar // per * long
                         m.cap(n)
+                    m.steps = {d1: m.held}
                 elif st == 0x80 and 16 <= d1 < 32:
                     if not m.new and not m.used and m.t - m.since < .5: m.notes = [n for n in m.notes if not any(n is h for h in m.held)]
                     m.held = None
@@ -99,7 +120,7 @@ class T(unittest.TestCase):
                     s = 1 if d1 == 63 else -1
                     if m.held is None or m.dead or m.louder: m.go(s)                   # after Volume, arrows change the bar
                     else:
-                        m.used = True; m.say("Notes nudged")
+                        m.rest(m.held); m.used = True; m.say("Notes nudged")
                         for n in m.held:
                             n[1] = round(n[1] + s * (.01 if m.shift else .1) / rate, 11); assert m.start - 1e-9 <= n[1] < m.end
                             for o in m.notes:
@@ -159,6 +180,120 @@ class T(unittest.TestCase):
         self.assertEqual(sum(b[0] == 0x90 for b in m.sent), sum(b[0] == 0x80 for b in m.sent))
         self.assertEqual(m.end, 8)
 
+    def test_quick_and_silent(self):
+        """The stand-in refuses a pad on its own, as that can be heard. And what can be done in one go is."""
+        kicks, hat = [[36, float(i), .25, 100.0, False] for i in range(16)], [42, 2.5, .25, 80.0, False]
+        steps = lambda m: [x[1] - 16 for x in m.sent if x[0] == 0x90 and 16 <= x[1] < 32]
+        m, e = self.move([hat], bars=4); e.at_beat = lambda track: 9.5                         # the playhead is in bar 3: that one goes first, then bar 4
+        self.assertIsNone(e.apply(0, 1, [[None, n[:4]] for n in kicks])); self.check(m, [hat, *kicks]); self.assertEqual(m.bar, 1); self.assertLess(m.t, 1.5)
+        self.assertEqual((steps(m), [n[1] for n in m.notes[1:]]), ([0, 4, 8, 12] * 4, [*range(8, 16), *range(8)])); m.sent.clear()
+        self.assertIsNone(e.apply(0, 1, [[n[:4], None] for n in kicks])); self.check(m, [hat]); self.assertEqual(steps(m), [])      # Delete and the pad
+        m, e = self.move(kicks + [[36, 17.0, .25, 100.0, False]], bars=4)                      # but not if a hit stays, as past the end of the loop
+        self.assertIsNone(e.apply(0, 1, [[n[:4], None] for n in kicks])); self.check(m, [[36, 17.0, .25, 100.0]]); self.assertEqual(len(steps(m)), 16)
+        early = [36, -2.6e-7, .2, 100.0, False]; m, e = self.move([early, hat, *kicks[1:]], bars=4)      # one no step reaches goes with the rest of its pad
+        self.assertIsNone(e.apply(0, 1, [[n[:4], None] for n in (early, *kicks[1:])])); self.check(m, [hat]); self.assertEqual(e.apply(0, 1, [[None, kicks[1][:4]]]), None)
+        m, e = self.move([early, *kicks[1:]], bars=4); self.assertEqual((e.apply(0, 1, [[n[:4], None] for n in (early, *kicks[1:8])]), m.sent), ("early", []))
+        m, e = self.keys([], bars=2); tune = [[p, t / 2, .25, 100.0] for t, p in enumerate((51, 54, 58, 51, 56, 54, 51, 49) * 2)]
+        self.assertIsNone(e.apply(3, 0, [[None, n] for n in tune])); self.check_keys(m, tune); self.assertLess(m.t, 2.5); self.assertEqual(len(steps(m)), 16)
+        m.sent.clear(); self.assertIsNone(e.apply(3, 0, [[n, None] for n in tune])); self.check_keys(m, []); self.assertLess(len(m.sent), 40)
+
+    def test_many_velocities_at_once(self):
+        """Scaled together: the steps of a page are held together, and each is let go when it has its clicks."""
+        rnd = random.Random(4); steps = lambda m: [x[1] for x in m.sent if x[0] == 0x90 and 16 <= x[1] < 32]
+        hits = [[p, t, .25, float(rnd.randint(20, 120)), False] for p, ts in ((36, range(8)), (42, [i / 4 + 4 for i in range(16)])) for t in ts]
+        for change in (lambda v: v * .6, lambda v: v * 1.5, lambda v: 70.0, lambda v: rnd.randint(1, 127), lambda v: v):
+            for busy in (0, .03):
+                to = [[*n[:3], max(1, min(127, round(change(n[3]))))] for n in hits]
+                m, e = self.move(hits, bars=2, busy=busy); self.assertIsNone(e.apply(0, 1, [[n[:4], b] for n, b in zip(hits, to)])); self.check(m, to)
+                if not busy: self.assertLessEqual(len(steps(m)), len(hits)); self.assertLess(m.t, 3)      # one by one it takes 6
+                m.sent.clear(); self.assertIsNone(e.apply(0, 1, [[n[:4], [*n[:3], 100.0]] for n in m.read()[2]])); self.check(m, [[*n[:3], 100.0] for n in hits])
+        tune = [[p, t, .25, v, False] for t, v in ((0, 90.0), (.5, 50.0), (1.25, 110.0), (4, 60.0), (4.25, 61.0)) for p in ((51, 54, 58) if t != .5 else (56,))]
+        for k in (.3, 1.4, 1):
+            to = [[*n[:3], max(1, min(127, round(n[3] * k)))] for n in tune]
+            m, e = self.keys(tune, bars=2); self.assertIsNone(e.apply(3, 0, [[n[:4], b] for n, b in zip(tune, to)])); self.check_keys(m, to); self.assertLess(m.t, 1.2)
+            self.assertLessEqual(len(steps(m)), 5)
+
+    def test_velocities_that_do_not_change(self):
+        """Volume isn't heard, or the edit is cancelled during the hold: nothing gets deleted, and every step is let go."""
+        hits = [[36, i / 4, .25, 50.0 + i, False] for i in range(16)]; ops = [[n[:4], [*n[:3], 90.0]] for n in hits]
+        for keys in (False, True):
+            m, e = self.keys(hits) if keys else self.move(hits); do = m.packet; m.packet = lambda *b: None if b[2] == 79 else do(*b)
+            self.assertEqual(e.apply(3 if keys else 0, 0 if keys else 1, ops), "failed"); self.assertEqual(m.read()[2], hits); self.assertIsNone(m.held)
+            for after in (3, 8, 16, 19, 25, 40):
+                m, e = self.keys(hits) if keys else self.move(hits); do = m.packet
+                def packet(*b):
+                    do(*b)
+                    if len(m.sent) >= after: e.halted = lambda: True
+                m.packet = packet; self.assertIn(e.apply(3 if keys else 0, 0 if keys else 1, ops), ("stopped", None)); self.assertIsNone(m.held)
+                self.assertEqual([n[:3] for n in m.read()[2]], [n[:3] for n in hits]); self.assertEqual(sum(b[0] == 0x90 for b in m.sent), sum(b[0] == 0x80 for b in m.sent)); self.assertEqual(m.master, 0)
+
+    def test_locked_shift(self):
+        m, s = self.fake(); m.locked = True; self.assertEqual((s.press(0, 1, [[36, 0]]), m.sent), ("shift", []))      # a step would open a menu
+
+    def test_steps_of_muted_pads(self):
+        m, s = self.fake(); m.mutes = (36, 38)
+        self.assertIsNone(s.press(0, 1, [[36, 0], [36, 1], [38, 0], [37, 0], [36, 2]])); self.assertEqual({tuple(n[:2]) for n in m.notes}, {(36, 0), (36, 1), (36, 2), (38, 0), (37, 0)})
+        for sel in (36, 38, 45):                                                           # whichever was selected before, nobody can tell
+            m, e = self.move([[36, 0.0, .25, 100.0, False]]); m.mutes, m.sel = (36, 38), sel
+            self.assertIsNone(e.apply(0, 1, [[[36, 0, .25, 100], [36, .5, .25, 80]], [None, [38, 0, .25, 100]]])); self.check(m, [(36, .5, .25, 80), (38, 0, .25, 100)])
+        m, s = self.fake(); m.mutes = tuple(range(36, 52)); self.assertEqual((s.press(0, 1, [[36, 0]]), m.notes), ("muted", []))
+
+    def test_halfway_between_two_fine_steps(self):
+        for t in (.63625, 1.63625, 2.63625, 3.13875, .00125, 2.24875):                        # neither is nearer: either will do
+            m, e = self.move([[36, 2.75, .25, 98.0, False]])
+            self.assertIsNone(e.apply(0, 1, [[[36, 2.75, .25, 98], [36, t, .1, 70]]]), t); n = m.notes[0]
+            self.assertTrue(abs(n[1] - t) < .0013 and abs(n[2] - .1) < .013 and abs(n[3] - 70) < 1, n)
+
+    def test_rest_of_a_note_held_past_the_end(self):
+        for drum in (True, False):
+            notes = [[40, -2.6e-7, .339, 70.0, False], [38, .75, .4, 11.0, False], [40, 3.97, .03 + 2.6e-7, 68.0, False]]
+            m, e = self.move(notes) if drum else self.keys(notes); m.tied = True
+            self.assertIsNone(e.apply(*m.read()[:2], [[notes[2][:4], [40, 3.93, .03, 68]]]))
+            (self.check if drum else self.check_keys)(m, [(40, 0, .339, 70), (38, .75, .4, 11), (40, 3.93, .03, 68)])
+
+    def test_a_nudge_that_shows_late(self):
+        for drum in (True, False):
+            m, e = self.move([[36, 1.0, .25, 90.0, False]]) if drum else self.keys([[36, 1.0, .25, 90.0, False]])
+            read, stale, late = m.read, [], []
+            def slow():                                      # the first time it moves, that is only seen 0.6 s later
+                now = read()
+                if now and now[2] and now[2][0][1] != 1.0 and not late: stale.append(m.t); late.append(m.t + .6)
+                return (*now[:2], [[36, 1.0, .25, 90.0, False]]) if late and m.t < late[0] else now
+            e.notes = slow; self.assertIsNone(e.apply(*read()[:2], [[[36, 1, .25, 90], [36, 1.5, .25, 90]]])); self.assertEqual(len(stale), 1)
+            (self.check if drum else self.check_keys)(m, [(36, 1.5, .25, 90)])
+
+    def test_note_from_before_the_start_meets_another(self):
+        early, rest = [29, -2.6e-7, .339, 70.0, False], [[35, .75, .4, 11.0, False], [29, 2.0459, .3054, 78.0, False]]
+        for op, left in (([None, [29, 0, .25, 100]], rest), ([rest[1][:4], [29, 0, .25, 78]], rest[:1])):
+            m, e = self.keys([early, *rest]); self.assertIsNone(e.apply(*m.read()[:2], [op]))
+            self.check_keys(m, [(29, -2.6e-7, 2.6e-7, 70), tuple(op[1]), *(tuple(n[:4]) for n in left)])
+
+    def test_pressure_is_only_lost_if_asked(self):
+        for drum in (1, 0):
+            for bare in (False, True):
+                notes = [[36, 0.0, .25, 100.0, True], [40, 1.0, .25, 90.0, False]]; ops = [[[36, 0, .25, 100], [36, 3, .25, 100]], [[40, 1, .25, 90], [40, 2, .25, 90]]]
+                m, e = self.move(notes) if drum else self.keys(notes); at = m.read()[:2]; e.bare = bare; n = len(m.sent)
+                self.assertEqual(e.apply(*at, ops), None if bare else "pressure"); self.assertEqual(e.lost, int(bare))
+                (self.check if drum else self.check_keys)(m, [(36, 3, .25, 100), (40, 2, .25, 90)] if bare else [tuple(n[:4]) for n in notes])
+                if not bare: self.assertFalse(any(st == 0x90 and 16 <= d1 < 32 for st, d1, _ in m.sent[n:]))      # refused before anything was touched
+
+    def test_progress_and_cancel(self):
+        notes = [[36, i * .25, .25, 100.0, False] for i in range(16)]; seen = []
+        m, e = self.move(notes); e.report = lambda at, of: seen.append((at, of))
+        self.assertIsNone(e.apply(0, 1, [[n[:4], [36, n[1], .15, 60]] for n in notes])); self.assertEqual(seen, [(i, 16) for i in range(17)])
+        for drum, make in ((1, Editor), (0, None)):
+            m, s = self.fake(notes, drum=1); e = Editor(s, m.read, lambda: len(seen) > 5); seen.clear(); e.report = lambda at, of: seen.append((at, of))
+            self.assertEqual(e.apply(0, 1, [[n[:4], [36, n[1], .15, 60]] for n in notes]), "stopped")
+            self.assertEqual((m.held, m.shift, sum(n[3] < 61 for n in m.notes), len(m.notes)), (None, False, 5, 16))    # nothing is left half done or held
+
+    def test_a_new_clip_with_a_longer_loop(self):
+        ops = [[None, [38, t, .25, 100]] for t in (1, 5, 14.5)]
+        m, e = self.move([], slot=4); self.vacant(m, e, 0, 4); region, loops = e.steps.region, []
+        def longer(t, s, a, b): loops.append((a, b)); m.end = b
+        e.steps.region = longer
+        self.assertIsNone(e.apply(0, 4, ops, [0, 16])); self.assertEqual(loops, [(0, 16)]); self.check(m, [(38, 1, .25, 100), (38, 5, .25, 100), (38, 14.5, .25, 100)])
+        m, e = self.move([], slot=4); self.vacant(m, e, 0, 4); self.assertEqual((e.apply(0, 4, ops), m.notes), ("end", []))    # without, there is one bar
+
     def test_steps_from_past_the_end(self):
         # The bug: with an empty bar past the end on screen, a press made the clip longer.
         for page in (1, 2, 7):
@@ -196,7 +331,7 @@ class T(unittest.TestCase):
         A, B, before = [36, 5.0, .25, 90.0, False], [38, 11.0, .25, 60.0, False], [40, 2.0, .25, 70.0, False]
         m, e = self.move([before, A, B, [41, 13.0, .25, 90.0, False]], 2, start=1)              # the last is left from a bar taken away
         self.assertIsNone(e.double(0, 1)); self.assertEqual((m.start, m.end), (4, 20)); self.check(m, [before, A, B, [36, 13.0, .25, 90.0], [38, 19.0, .25, 60.0]])
-        self.assertIsNone(e.steps.undouble(0, 1, 12)); self.assertEqual((m.start, m.end), (4, 12)); self.check(m, [before, A, B])
+        self.assertIsNone(e.steps.undouble(0, 1, 12, m.read)); self.assertEqual((m.start, m.end), (4, 12)); self.check(m, [before, A, B])
         early, last = [36, 4 - 2.6e-7, .08, 127.0, False], [37, 3.9779, .0221, 127.0, False]            # last: played at the end of bar 1
         before = [before, last]
         m, e = self.move([*before, early], 1, start=1)
@@ -249,7 +384,7 @@ class T(unittest.TestCase):
             if meter[1] not in (4, 8): s.read = lambda b=m.info(): b[:36] + bytes(meter) + b[38:]
             self.assertEqual(s.region(0, 1, start, end), why); self.assertEqual((m.start, m.end) == (start, end), not why); self.assertFalse(m.shift or m.loop_on or m.down); self.assertTrue(why is None or not m.sent)
         m, e = self.move([A], 4 / 3, meter=(3, 4)); self.assertIsNone(e.double(0, 1)); self.assertEqual(m.end, 8); self.check(m, [A, [36, 5.0, .25, 90.0]])
-        self.assertIsNone(e.steps.undouble(0, 1, 4)); self.assertEqual(m.end, 4)
+        self.assertIsNone(e.steps.undouble(0, 1, 4, m.read)); self.assertEqual(m.end, 4)
         m, e = self.move([A, [37, 5.0, .25, 90.0, False]], 4 / 3, meter=(3, 4)); self.assertIsNone(e.double(0, 1)); self.assertEqual(m.end, 8); self.check(m, [A, [36, 5.0, .25, 90.0]])
         m, e = self.move([A, [36, 7.0, .25, 90.0, False]], 1.5, start=.25)                 # it starts in the middle of a bar, and stays there
         for end in (3, 9.75, 2, 7): self.assertIsNone(e.steps.region(0, 1, 1, end)); self.assertEqual((m.start, m.end, m.shift), (1, end, False))
@@ -261,7 +396,7 @@ class T(unittest.TestCase):
         both = [A, B, [36, 5.0125, .0975, 127.0], [38, 7.0, .25, 60.0]]
         m, e = self.move([A, B], page=2, kit=True)
         self.assertIsNone(e.double(0, 1)); self.assertEqual(m.end, 8); self.check(m, both)
-        self.assertIsNone(e.steps.undouble(0, 1, 4)); self.assertEqual(m.end, 4); self.check(m, [A, B])
+        self.assertIsNone(e.steps.undouble(0, 1, 4, m.read)); self.assertEqual(m.end, 4); self.check(m, [A, B])
         # Notes left from a bar that was taken away must not end up under the copies.
         m, e = self.move([A, B, [36, 5.0125, .0975, 127.0, False], [40, 6.0, .25, 90.0, False]])
         self.assertIsNone(e.double(0, 1)); self.assertEqual(m.end, 8); self.check(m, both)
@@ -270,7 +405,7 @@ class T(unittest.TestCase):
         m, e = self.move([early, *flam])
         self.assertIsNone(e.double(0, 1)); self.assertEqual((m.end, e.added, e.missed), (8, 1, 1))
         self.check(m, [early, *flam, [36, 4.0, .0809, 127.0], [38, 4.0432, .01, 56.0]])
-        self.assertIsNone(e.steps.undouble(0, 1, 4, e.added)); self.assertEqual(m.end, 4); self.check(m, [early, *flam])
+        self.assertIsNone(e.steps.undouble(0, 1, 4, m.read, e.added)); self.assertEqual(m.end, 4); self.check(m, [early, *flam])
         m, e = self.move([A], 9)
         self.assertEqual((e.double(0, 1), m.sent), ("long", []))
         m, e = self.move([A], loop_mode=True)
@@ -363,12 +498,13 @@ class T(unittest.TestCase):
         redone = []
         e.steps.press(0, 1, [[40, 1.25]]); m.sent.clear()
         e.steps.shifted = lambda press: redone.append(1)
-        self.assertEqual(e.steps.undouble(0, 1, 4), "failed"); self.assertEqual(len(redone), 1)
+        self.assertEqual(e.steps.undouble(0, 1, 4, m.read), "failed"); self.assertEqual(len(redone), 1)
 
     def test_undouble_only_undoes_that(self):
         m, e = self.move([[36, 1.0, .25, 90.0, False]])
         class P(Presser):
-            def __init__(p): p.midi, p.halt, p.doubled, p.link, p.slot, p.arrived = m, threading.Event(), None, m, None, False
+            trail = None
+            def __init__(p): p.midi, p.halt, p.quit, p.doubled, p.link, p.slot, p.arrived = m, threading.Event(), threading.Event(), None, m, None, False
         import live
         real, live.Steps = live.Steps, lambda midi: e.steps
         try:
@@ -380,6 +516,34 @@ class T(unittest.TestCase):
                 if between == "hand": m.hand += 1
                 self.assertIsNone(p.do({**at, "undouble": 4})); self.assertEqual((m.end, len(m.notes)), (4, notes))
             p = P(); self.assertIsNone(p.do({**at, "dup": True})); self.assertEqual((p.slot, p.arrived), (0, True))
+        finally:
+            live.Steps = real
+
+    def test_rewind(self):
+        notes = [[37, .043, .009, 56.0, False], [37, .052, .017, 72.0, False], [37, .069, .095, 1.0, False], [40, 1.0, .25, 90.0, False]]     # three in a step: no press can make that
+        m, e = self.move(notes); back = [[n[:4] for n in notes], [0, 4]]; hits = [[n[:4], None] for n in notes[:3]] + [[None, [37, 0, .1, 72]]]
+        class P(Presser):
+            trail = doubled = slot = None
+            arrived = False
+            def __init__(p): p.midi, p.halt, p.quit, p.link = m, threading.Event(), threading.Event(), m
+        import live
+        real, live.Steps = live.Steps, type("S", (Steps,), {"__new__": lambda c, midi: e.steps})
+        try:
+            p, at = P(), dict(track=0, slot=1); do = lambda **k: p.do({**at, **k})
+            self.assertEqual(do(rewind=back), "changed"); self.assertEqual(m.notes, notes)            # nothing was done from here
+            self.assertIsNone(do(ops=hits)); self.assertEqual(len(m.notes), 2); self.assertIsNone(do(ops=[[[40, 1, .25, 90], [40, 2, .25, 60]]]))
+            self.assertIsNone(do(rewind=back)); self.check(m, [tuple(n[:4]) for n in notes])
+            self.assertIsNone(do(ops=hits)); now = sorted(map(str, m.notes))
+            self.assertEqual(do(rewind=[[[44, 0, .25, 100]], [0, 4]]), "changed"); self.assertEqual(sorted(map(str, m.notes)), now)      # never was like that: all of it is redone
+            self.assertIsNone(do(rewind=[[[40, 1, .25, 90]], [0, 4]], ops=[[[37, 0, .1, 72], None]])) ; self.check(m, [(40, 1, .25, 90)])    # one way or the other
+            self.assertIsNone(do(ops=[[None, [44, k / 4, .1, 80]] for k in range(16)])); self.assertEqual(len(m.notes), 17); told = []
+            real_editor = p.editor
+            def editor(*a):
+                e = real_editor(*a); e.report = lambda at, of: (told.append((at, of)), len(told) > 4 and p.halt.set()); return e
+            p.editor = editor; one = [[[40, 1, .25, 90]], [0, 4]]
+            self.assertEqual(do(rewind=one), "stopped"); self.assertTrue(1 < len(m.notes) < 17); self.assertTrue(all(of == 1 for _, of in told))      # left where it is
+            p.halt.clear(); p.editor = real_editor; self.assertIsNone(do(rewind=one)); self.check(m, [(40, 1, .25, 90)])                              # and the next one goes on from there
+            m.hand += 1; n = len(m.past); self.assertEqual((do(rewind=back), len(m.past)), ("changed", n))                            # someone has used the Move since
         finally:
             live.Steps = real
 
@@ -521,7 +685,7 @@ class T(unittest.TestCase):
             for at in range(0, 32, 5):
                 m, s = self.fake(bars=2, page=at, rate=rate); self.assertEqual(s.place(s.cell(t)), (page, button))
                 self.assertIsNone(s.press(0, 1, [[36, t]])); self.assertEqual((m.notes, m.end), ([[36, t, 1 / rate, 100.0, False]], 8)); self.assertEqual(self.bar_name(m.bar, -(-4 * rate // (16 if rate % 3 else 12))), name)
-                self.assertLess(sum(x[0] == 0xB0 and x[2] > 0 for x in m.sent), abs(min(at, m.bar + 40) - page) + 3)       # straight there, not by way of bar 1
+                self.assertLess(sum(x[0] == 0xB0 and x[1] in (62, 63) and x[2] > 0 for x in m.sent), abs(min(at, m.bar + 40) - page) + 3)       # straight there, not by way of bar 1
                 same = [c for c in range(8 * rate) if s.place(c)[0] == page]; self.assertTrue(all(list(s.beside(c)) == same for c in same))
                 self.assertIsNone(s.press(0, 1, [[36, t]])); self.assertEqual(m.notes, [])
 
@@ -539,7 +703,7 @@ class T(unittest.TestCase):
     def test_two_hits_in_a_sixteenth(self):
         A, B = [36, 1.0, .125, 100.0], [36, 1.125, .125, 60.0]
         m, e = self.move([], rate=8); self.assertIsNone(e.apply(0, 1, [[None, A], [None, B]])); self.check(m, [A, B]); self.assertIsNone(e.apply(0, 1, [[A, None]])); self.check(m, [B])
-        m, e = self.move([], rate=4); self.assertEqual((e.apply(0, 1, [[None, A], [None, B]]), len(m.notes)), ("crowded", 1))
+        m, e = self.move([], rate=4); self.assertEqual((e.apply(0, 1, [[None, A], [None, B]]), m.sent), ("crowded", []))
 
     def test_loop_that_ends_within_a_step(self):
         """1/8T steps go 7.667 to 8. The loop ends at 7.75, as the wheel always trims by 1/16s."""
@@ -578,6 +742,9 @@ class T(unittest.TestCase):
                 struct.pack_into("Bbbb", b, 296 + 3 * 164, 1, slot, 1, 0)
                 struct.pack_into("<BBhffff", b, 296 + 3 * 164 + 4 + slot * 20, 1, 1, 0, m.start, m.end, m.start, m.end)
                 return bytes(b)
+            tied = False
+            def rest(m, hand):                                                             # of a note held past the end: gone once that one is changed
+                if m.tied: m.src[:] = [n for n in m.src if n[1] > m.start - 1e-9 or not any(h[0] == n[0] and h[1] + h[2] > m.end - 1e-9 for h in hand)]
             # Notes in the hand don't change the others until the step is let go.
             def view(m):
                 out, hand = [list(n) for n in m.src], m.held or []
@@ -591,7 +758,9 @@ class T(unittest.TestCase):
                         out.append([h[0], m.start - 2.6e-7, h[1] + h[2] - m.end, h[3], False]); h[2] = m.end - h[1]
                 return out
             def read(m): return 3, slot, sorted(m.view(), key=lambda n: (n[1], n[0]))
-            def first_bar(m): return m.bar == 0
+            def first_bar(m): return m.bar == 0 or m.shifted
+            def arrows(m): return (0, 0) if m.shifted else (24 * (m.bar > 0), 24)
+            def pressed(m, cc): return m.shifted
             def loop_mode(m): return False
             def pitch(m, i):
                 if chromatic: return root + 12 * m.oct + i % 8 + i // 8 * 5
@@ -603,10 +772,10 @@ class T(unittest.TestCase):
             def packet(m, cin, st, d1, d2):
                 assert cin and 0 <= d1 < 128 and 0 <= d2 < 128
                 m.sent.append((st, d1, d2)); mine = m.held
-                assert mine is None or not m.fresh or st != 0xB0                          # a note added in this hold isn't held yet
+                assert mine is None or not m.fresh or st != 0xB0 or d1 == 49                          # a note added in this hold isn't held yet
                 if st == 0x90 and 68 <= d1 < 100:
-                    p = m.pitch(d1 - 68)
-                    if mine is None: return
+                    p = m.pitch(d1 - 68); assert m.shifted, "that can be heard"
+                    if mine is None: m.chord = [p]; return
                     old = [n for n in mine if n[0] == p]
                     if old: m.src = [n for n in m.src if n is not old[0]]; m.held = [n for n in mine if n is not old[0]]
                     else:
@@ -614,11 +783,17 @@ class T(unittest.TestCase):
                         m.src.append(n); mine.append(n); m.out.add(id(n))
                     m.used = True
                 elif st == 0x80 and 68 <= d1 < 100: pass
+                elif st == 0x90 and 16 <= d1 < 32 and mine is not None:                      # more steps, held together
+                    k = m.bar // per * size + m.bar % per * row + self.button(d1 - 16, rate); assert not m.fresh and not m.used
+                    m.steps[d1] = [n for n in m.src if k / rate - 1e-9 <= n[1] < (k + 1) / rate - 1e-9]; assert m.steps[d1], "an empty step"
+                    m.held, m.since = sum(m.steps.values(), []), m.t; m.out |= {id(n) for n in m.steps[d1] if n[1] + n[2] > m.end + 1e-6}
+                elif st == 0x80 and 16 <= d1 < 32 and len(m.steps) > 1:
+                    some = m.steps.pop(d1); m.held = sum(m.steps.values(), [])
+                    if not m.used and m.t - m.since < .5: m.src = [n for n in m.src if not any(n is h for h in some)]
                 elif st == 0x90 and 16 <= d1 < 32:
-                    assert mine is None
                     in_bar = m.bar % per * row + self.button(d1 - 16, rate); assert in_bar < size
                     m.cellno, m.since, m.used, m.debt = m.bar // per * size + in_bar, m.t, False, {}; assert m.start - 1e-9 <= m.cellno / rate < m.end - 1e-9
-                    m.held = [n for n in m.src if m.cellno / rate - 1e-9 <= n[1] < (m.cellno + 1) / rate - 1e-9]; m.fresh = not m.held; m.out = {id(n) for n in m.held if n[1] + n[2] > m.end + 1e-6}
+                    m.held = [n for n in m.src if m.cellno / rate - 1e-9 <= n[1] < (m.cellno + 1) / rate - 1e-9]; m.fresh = not m.held; m.out = {id(n) for n in m.held if n[1] + n[2] > m.end + 1e-6}; m.steps = {d1: m.held}
                 elif st == 0x80 and 16 <= d1 < 32:
                     if not m.used and m.t - m.since < .5:
                         if mine: m.src = [n for n in m.src if not any(n is h for h in mine)]
@@ -634,6 +809,7 @@ class T(unittest.TestCase):
                 elif st == 0xB0 and d1 in (62, 63) and d2:
                     s = 1 if d1 == 63 else -1
                     if not mine: m.bar = max(0, m.bar + s); m.say(self.bar_name(m.bar, per)); return
+                    m.rest(mine)
                     for n in mine: n[1] = round(n[1] + s * (.01 if m.shifted else .1) / rate, 11); assert m.start - 1e-9 <= n[1] < m.end
                     m.used = True; m.say("Notes nudged")
                 elif st == 0xB0 and d1 in (14, 79):

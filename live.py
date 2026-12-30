@@ -5,16 +5,22 @@ stdin : JSON lines. {} is a keep-alive.
         {"press": {id, track, slot, ...}}        change it, with one of
              hits: [[pitch, beat]]               toggle the drum steps that start there
              ops: [[from, to]]                   change notes; each is [pitch, t, d, vel] or null. In the empty slot that is
-                                                 picked on its track, this makes a clip
+                                                 picked on its track, this makes a clip. With bare: true, notes with recorded
+                                                 pressure or bend may be made again without it; done.lost says how many
              loop: [start, end]                  set the loop, in beats
              double: true | undouble: end        double the loop | take that back, so it ends there again
+             rewind: [notes, [start, end]]       Move's own Undo until the clip is like that. If that can't be, `ops` if given
              dup: true                           copy the clip to the next empty slot; done.slot says which
         {"press": {id, act, track, slot}}        or work the Move itself, see Panel: act is go, stop, empty, delete,
-                                                 undelete, paste (with from: [track, slot]), unpaste, play, halt, or
-                                                 open (with set: its id)
+                                                 undelete, paste (with from: [track, slot]), unpaste, play, halt, open,
+                                                 copyset or dropset (with set: its id), or one of these, with a value:
+                                                 column, mute, solo, volume, pads, hear, tempo, groove, key
+        {"cancel": true}                         leave the change that is being made where it is, and any after it
 stdout: JSON lines with the transport state, about 25 a second, and the clip being edited when it changes.
         track: the selected one; now, next, since: per track, the slot that plays, the one lined up (-1: about to stop), the beat it started at;
         empty: per track, the empty slot that is picked, if any; grid: the Move's step grid, in steps per beat
+        mix: per track, muted, soloed, volume in dB; song: tempo, groove in percent, root note and scale
+        mutes: per track, its muted drum pads as last seen, or null; work: how far a change is, [at, of]; rec: recording
 
 Positions and notes are read from Schwung's shared memory. Presses go through Schwung's own schwung-testd, which
 writes its MIDI ring safely; this file never writes to shared memory itself.
@@ -132,6 +138,7 @@ class Surface:
     """Move's own lights and announcements: which bar and pad it shows, and whether it is in Loop Mode."""
     EVENTS, NOTES, CCS = 20, 24, 24 + 256
     LIT, SOUNDS = 122, 126                                   # the selected pad; any pad while it sounds
+    MUTED = 123, 80                                          # a muted pad, selected or not; the same while it would sound
 
     def __init__(self):
         with open(SURFACE, "rb") as f:
@@ -143,6 +150,13 @@ class Surface:
 
     def first_bar(self):
         return self.lights[self.CCS + 62] == 0               # the left arrow is dark on bar 1
+
+    def arrows(self):
+        return self.lights[self.CCS + 62], self.lights[self.CCS + 63]
+
+    def pressed(self, cc):
+        """Is this button seen as held? For Shift and Delete, which light up."""
+        return self.lights[self.CCS + cc] > 100
 
     def loop_mode(self):
         return self.lights[self.CCS + 58] > 100
@@ -156,6 +170,15 @@ class Surface:
 
     def sounding(self, p):
         return self.light(p) == self.SOUNDS
+
+    def lit(self, p):
+        return self.light(p) in (self.LIT, self.SOUNDS)
+
+    def muted(self, p):
+        return self.light(p) in self.MUTED
+
+    def recording(self):
+        return self.lights[self.CCS + 86] == 127
 
     def pads(self):
         return list(self.lights[self.NOTES + 68:self.NOTES + 100])
@@ -172,8 +195,9 @@ class Surface:
 
 class Steps:
     """Edits a drum clip by pressing Move's own buttons, so Move makes the change itself (and can undo it)."""
-    VALID, ROOT, SELECTED, METER, SCALE, STEP, CLIPS, STRIDE = 28, 33, 34, 36, 52, 288, 296, 164
+    VALID, ROOT, SELECTED, METER, TEMPO, SCALE, TRACKS, STEP, CLIPS, STRIDE = 28, 33, 34, 36, 40, 52, 112, 288, 296, 164
     LEFT, RIGHT, LOOP, WHEEL, SHIFT, UNDO, COPY = 62, 63, 58, 14, 49, 56, 60
+    DELETE = 119
     DOUBLE = 30                                              # step 15, with Shift
     GRIDS = 3, 4, 6, 8, 12, 16                               # steps per beat: 1/8T, 1/16, 1/16T, 1/32, 1/32T, 1/64
     tracks = None                                            # what the tracks are about to do, if someone keeps track of it
@@ -181,7 +205,8 @@ class Steps:
     def __init__(self, midi, nap=time.sleep, read=None, surface=None, clock=time.monotonic):
         self.midi, self.nap, self.clock = midi, nap, clock
         self.read, self.surface = read or self._read, surface or Surface()
-        self.page = self.hands = self._rate = None
+        self.page = self.hands = self._rate = self.chosen = None
+        self.dimmed = False
 
     @staticmethod
     def _read():
@@ -216,6 +241,21 @@ class Steps:
         step, triplet = struct.unpack_from("<fB", b, cls.STEP)
         rate, meter = next((n for n in cls.GRIDS if abs(step * n - 1) < 1e-3), None), cls.meter(b)
         return rate if rate and meter and (rate % 3 == 0) == bool(triplet) and not rate * 4 * meter[0] % meter[1] else None
+
+    @classmethod
+    def mixer(cls, b):
+        """Per track: muted, soloed, volume in dB. None if that isn't known."""
+        out = [struct.unpack_from("<BBxxxf", b, cls.TRACKS + t * 44 + 35) for t in range(4)]
+        ok = b[:7] == b"MOVEINF" and b[cls.VALID] == 1 and all(m < 2 and s < 2 and db > -1000 for m, s, db in out)
+        return [[bool(m), bool(s), round(db, 2)] for m, s, db in out] if ok else None
+
+    @classmethod
+    def song(cls, b):
+        """Tempo, groove in percent, root note and scale. None if that isn't known."""
+        (tempo, groove), root = struct.unpack_from("<ff", b, cls.TEMPO), struct.unpack_from("b", b, cls.ROOT)[0]
+        scale = b[cls.SCALE:cls.SCALE + 24].split(b"\0")[0].decode("utf8", "replace")
+        ok = b[:7] == b"MOVEINF" and b[cls.VALID] == 1 and tempo > 0 and groove >= 0 and 0 <= root < 12 and scale
+        return {"tempo": round(tempo, 2), "groove": round(groove, 1), "root": root, "scale": scale} if ok else None
 
     @property
     def rate(self):
@@ -267,8 +307,8 @@ class Steps:
         state = self.midi.state()
         if state.get("overtake_mode", "0") != "0":
             return "module"
-        if state.get("shift_held", "0") != "0":
-            return "shift"
+        if state.get("shift_held", "0") != "0" or self.surface.pressed(self.SHIFT):
+            return "shift"                                   # held, or locked by tapping it twice
         if struct.unpack_from("b", b, self.SELECTED)[0] != track:
             return "track"
         valid, current, _, drum = struct.unpack_from("Bbbb", b, self.CLIPS + track * self.STRIDE)
@@ -319,6 +359,10 @@ class Steps:
             self.nap(0.01)
         return True
 
+    def heard(self):
+        """For half a second after a track's volume was turned, Move shows just that and says nothing else."""
+        self.wait(lambda: not self.surface.text()[1].startswith("Track Volume"), 0.8)
+
     def _tap(self, down, up):
         try:
             self.midi.packet(*down)
@@ -333,21 +377,42 @@ class Steps:
     def button(self, cc):
         self._tap((0x0B, 0xB0, cc, 127), (0x0B, 0xB0, cc, 0))
 
-    def watch(self, pad, lit):
-        """Press a pad and tell whether it lit up at any moment. One that is sounding has another light, so with hits
-        on step after step it only looks selected for a moment around the press."""
-        def look(seconds):
-            end, seen = self.clock() + seconds, False
-            while self.clock() < end:
+    def burst(self, buttons):
+        """Tap several steps of the page shown, one right after the other: Move takes that in at once."""
+        for i in buttons:
+            try:
+                self.midi.packet(0x09, 0x90, 16 + i, 100)
                 self.nap(0.004)
-                seen = lit() or seen
-            return seen
+            finally:
+                self.midi.packet(0x08, 0x80, 16 + i, 0)
+            self.nap(0.004)
+
+    def with_(self, cc, pad, step=False):
+        """Tap a pad with Shift or Delete held. Either way it makes no sound, once the Move has seen that button: then
+        its light is on. `step`: while a step is held, too."""
+        if not step:
+            self.steady()
+        dims = cc == self.SHIFT and not step and any(self.surface.arrows())     # with a step, they stay lit
         try:
-            self.midi.packet(0x09, 0x90, pad, 1)
-            seen = look(0.05)
+            self.midi.packet(0x0B, 0xB0, cc, 127)
+            self.nap(0.02)
+            self.wait(lambda: self.surface.pressed(cc), 0.15)
+            if dims:
+                self.dimmed = self.wait(lambda: not any(self.surface.arrows()), 0.15)
+            try:
+                self.midi.packet(0x09, 0x90, pad, 1)
+                self.nap(0.005)
+            finally:
+                self.midi.packet(0x08, 0x80, pad, 0)
         finally:
-            self.midi.packet(0x08, 0x80, pad, 0)
-        return look(0.04) or seen
+            self.midi.packet(0x0B, 0xB0, cc, 0)
+
+    def steady(self):
+        """Shift puts the arrows' lights out, and they tell which bar is shown. Wait until they are back."""
+        if self.dimmed:
+            self.wait(lambda: any(self.surface.arrows()), 0.2)
+            self.nap(0.004)
+            self.dimmed = False
 
     def turn_to(self, key):
         """Press an arrow. Returns the page that Move then says it shows."""
@@ -358,7 +423,11 @@ class Steps:
             if m and bool(m[2]) == (per > 1):
                 seen.append((int(m[1]) - 1) * per + int(m[2] or 1) - 1)
             return seen
-        self.button(key)
+        try:
+            self.midi.packet(0x0B, 0xB0, key, 127)
+            self.nap(0.005)
+        finally:
+            self.midi.packet(0x0B, 0xB0, key, 0)
         if not self.wait(said):
             raise Stop("bar")
         return seen[0]
@@ -368,6 +437,7 @@ class Steps:
         first = self.surface.first_bar
         if page < 0:
             raise Stop("bar")
+        self.steady()
         if self.hands != self.surface.hands():               # someone may have changed it by hand
             self.page = None
         at, self.page = self.page, None                      # until it is sure
@@ -385,25 +455,39 @@ class Steps:
             raise Stop("bar")
         self.page = page
 
+    @staticmethod
+    def pad_of(pitch):
+        """The drum pad's button."""
+        return 68 + (pitch - 36) // 4 * 8 + (pitch - 36) % 4
+
+    def pick(self, pitch, seen, seconds):
+        """Shift and a pad selects it without playing it."""
+        self.with_(self.SHIFT, self.pad_of(pitch))
+        return self.wait(seen, seconds)
+
     def select(self, pitch):
-        """Select the drum pad. Velocity 1, so it is practically silent, and only if it isn't selected yet."""
-        lit, tries = lambda: self.surface.pad() == pitch, 0
+        """Select the drum pad. While a pad sounds, or if it is muted, its light doesn't say whether it is selected. But
+        the light of the one before goes out. And what was selected from here stays so until somebody touches the Move."""
+        look, hands = self.surface, self.surface.hands()
         for i in range(6):
-            if lit():
+            now = look.pad()
+            if now == pitch or now is None and self.chosen == (pitch, hands):
+                self.chosen = pitch, hands
                 return
-            if self.watch(68 + (pitch - 36) // 4 * 8 + (pitch - 36) % 4, lit) or self.wait(lit, 0.15):
-                return
-            if self.surface.sounding(pitch) and i < 4:       # the next hit came just when it would have lit up
-                self.nap(0.02 * i)                           # so try at another moment of the step
-                continue
-            if tries == 2:
-                break
-            tries += 1
-            if self.surface.pad() is None:                   # Move is focused on the whole kit and lights no pad
-                self.button(self.RIGHT if self.surface.first_bar() else self.LEFT)
-                self.page = None                             # show() goes back
-                if self.wait(lit):
+            if now is not None:
+                if self.pick(pitch, lambda: look.pad() == pitch or not look.lit(now), 0.3):
+                    self.chosen = pitch, hands
                     return
+                continue
+            other = next((p for p in range(36, 52) if p != pitch and not look.muted(p) and not look.sounding(p)), None)
+            if other is None and look.muted(pitch):
+                raise Stop("muted")
+            if self.pick(pitch if other is None else other, lambda: look.pad() is not None, 0.15) or i < 2:
+                continue
+            self.steady()
+            self.button(self.RIGHT if look.first_bar() else self.LEFT)  # Move is focused on the whole kit and lights no pad
+            self.page = None                                 # show() goes back
+            self.wait(lambda: look.pad() is not None)
         raise Stop("pad")
 
     def press(self, track, slot, hits):
@@ -412,18 +496,27 @@ class Steps:
             if any(abs(self.cell(t + 1e-3) / self.rate - t) > 1e-3 for _, t in hits):
                 raise Stop("regrid")
             hits = [(p, self.cell(t + 1e-3)) for p, t in hits]
-            for page, p, button, cell in sorted((self.place(cell)[0], p, self.place(cell)[1], cell) for p, cell in hits):
-                self.check(track, slot)
-                if not self.drums(track):
-                    raise Stop("track")
-                if cell / self.rate < self.whole(track, slot) - 1e-3:
-                    raise Stop("before")
-                self.select(p)
-                self.show(page)
-                self.note(16 + button, 100)
+            for page, pads in self.pages(hits):
+                for p, cells in pads:
+                    self.check(track, slot)
+                    if not self.drums(track):
+                        raise Stop("track")
+                    if cells[0] / self.rate < self.whole(track, slot) - 1e-3:
+                        raise Stop("before")
+                    self.select(p)
+                    self.show(page)
+                    self.burst([self.place(c)[1] for c in cells])
+                self.nap(0.05)
             return None
         except Stop as e:
             return e.args[0]
+
+    def pages(self, hits, first=0):
+        """[page, [pitch, steps]s]: what can be pressed in one go. It starts with page `first`, where the playhead is."""
+        out = {}
+        for p, cell in sorted(hits):
+            out.setdefault(self.place(cell)[0], {}).setdefault(p, []).append(cell)
+        return [(page, list(out[page].items())) for page in sorted(out, key=lambda page: (page < first, page))]
 
     def start(self, track, slot):
         """Where the clip's loop starts, in beats. 0 if that isn't known."""
@@ -449,7 +542,14 @@ class Steps:
             self.midi.packet(0x0B, 0xB0, self.SHIFT, 0)
         self.nap(0.03)
 
-    def undouble(self, track, slot, end, added=0):
+    def back(self, look):
+        """One press of Undo. Was anything undone? Move doesn't say the same thing twice in a row, so look() at the notes too."""
+        seen = lambda: (self.surface.text()[0], look())
+        before = seen()
+        self.button(self.UNDO)
+        return self.wait(lambda: seen() != before, 0.4)
+
+    def undouble(self, track, slot, end, look, added=0):
         """Move's own Undo, right after a Double loop and the hits that were added to it: the clip ends at `end` again.
         If that doesn't lead back to the Double loop, redo what was undone."""
         undone = 0
@@ -457,9 +557,7 @@ class Steps:
             self.check(track, slot)
             self.page = None
             for _ in range(1 + 8 * added):                   # a hit and its adjustments are a few undo steps
-                before = self.surface.text()[0]
-                self.button(self.UNDO)
-                if not self.wait(lambda: self.surface.text()[0] != before and self.surface.text()[1].startswith("Undo"), 0.6):
+                if not self.back(look):
                     break
                 undone += 1
                 if self.surface.text()[1] == "Undo Loop doubled":
@@ -469,6 +567,34 @@ class Steps:
             for _ in range(undone):
                 self.shifted(lambda: self.button(self.UNDO))
             return "failed"
+        except Stop as e:
+            return e.args[0]
+
+    def rewind(self, track, slot, there, look, most, step=lambda: None):
+        """Move's own Undo, step by step until `there()`: exact, also for notes no step press can make, and quick.
+        If that isn't reached in `most` steps, redo what was undone. step() is called before each, and may stop it there."""
+        undone = idle = 0
+        try:
+            self.check(track, slot)
+            self.page = None
+            while undone < most and idle < 3:                # one alone may have changed nothing that shows
+                step()
+                before = look()
+                idle = 0 if self.back(look) else idle + 1
+                undone += 1
+                self.wait(lambda: look() != before, 0.2)     # the notes can show a while after it says so
+                if there():
+                    self.nap(0.15)                           # and if that was an earlier press, this one took it too far
+                    for _ in range(4):
+                        if there():
+                            return None
+                        before = look()
+                        self.shifted(lambda: self.button(self.UNDO))
+                        undone -= 1
+                        self.wait(lambda: look() != before, 0.4)
+            for _ in range(undone):
+                self.shifted(lambda: self.button(self.UNDO))
+            return "changed"
         except Stop as e:
             return e.args[0]
 
@@ -664,10 +790,31 @@ class Tracks:
                 self.off = []
 
 
+class Mutes:
+    """The muted drum pads of each track, as of the last time Move showed that track's pads: only their lights tell."""
+    def __init__(self):
+        self.forget()
+
+    def forget(self):
+        self.now, self.seen = [None] * 4, None
+
+    def look(self, b, state, surface):
+        track, look = struct.unpack_from("b", b, Steps.SELECTED)[0], None
+        if 0 <= track < 4 and b[Steps.CLIPS + track * Steps.STRIDE + 3] == 1 and state.get("move_ui_mode") == "2" and state.get("overtake_mode", "0") == "0":
+            look = track, [p for p in range(36, 52) if surface.muted(p)]
+        if look and look == self.seen:                       # twice the same, so it isn't just changing
+            self.now[track] = look[1]
+        self.seen = look
+
+
 class Panel(Steps):
     """Launches, stops and deletes clips, opens sets and runs the transport, all with Move's own buttons. When a clip
     starts or stops is up to Move: at the next bar while it plays."""
-    VIEW, PLAY, DELETE = 50, 85, 119
+    VIEW, PLAY, DELETE, MUTE, VOLUME, CLICK, BACK = 50, 85, 119, 88, 79, 3, 51
+    TEMPO_DIALOG, GROOVE_DIALOG, KEY_DIALOG = 20, 22, 24     # step buttons, with Shift
+    # A track's volume after every 4 clicks of the wheel, from the top down
+    FADER = (6.0, 4.78, 3.55, 2.33, 1.11, 0.0, -1.22, -2.45, -3.67, -4.89, -6.11, -7.34, -8.56, -9.78, -11.01, -12.23, -13.45, -14.68, -15.9,
+             -17.12, -18.38, -19.96, -21.91, -24.24, -26.93, -30.01, -33.45, -37.27, -41.46, -46.02, -50.96, -56.27, -62.23, -70.0)
     COPIED, PASTED = "Clip copied", "Clip pasted"
     SESSION, NOTE, SETS_VIEW = "Session Mode", "Note Mode", "Set Overview"
 
@@ -675,22 +822,36 @@ class Panel(Steps):
         super().__init__(midi, **kw)
         self.tracks, self.playing = tracks, playing
 
-    def do(self, act, track, slot, uid=None, source=None):
+    def do(self, act, track, slot, uid=None, source=None, value=None):
         """Returns None, or what is in the way."""
         try:
             state = self.midi.state()
             if state.get("overtake_mode", "0") != "0":
                 raise Stop("module")
-            if state.get("shift_held", "0") != "0":
+            if state.get("shift_held", "0") != "0" or not self.wait(lambda: not self.surface.pressed(self.SHIFT), 0.1):
                 raise Stop("shift")
+            if act not in ("volume", "mute", "solo", "pads", "hear"):    # these don't need to be told anything
+                self.heard()
             if act == "open":
                 self.open(uid)
+            elif act in ("copyset", "dropset"):
+                {"copyset": self.copy_set, "dropset": self.drop_set}[act](uid)
             elif act in ("play", "halt"):
                 self.transport(act == "play")
             elif not self.filled(self.read()):
                 raise Stop("unknown")
             elif act == "paste":
                 self.paste(track, slot, source)
+            elif act == "column":
+                self.column(slot, value)
+            elif act in ("mute", "solo", "volume", "pads", "hear"):
+                {"mute": self.mute, "solo": self.solo, "volume": self.volume, "pads": self.mute_pads, "hear": self.hear}[act](track, value)
+            elif act == "tempo":
+                self.dial(self.TEMPO_DIALOG, "Tempo", act, value, 1, 0.1)
+            elif act == "groove":
+                self.dial(self.GROOVE_DIALOG, "Groove", act, value, 5, 1)
+            elif act == "key":
+                self.key(*value)
             else:
                 {"go": self.go, "stop": self.stop, "empty": self.vacate, "delete": self.delete, "undelete": self.undelete,
                  "unpaste": self.unpaste}[act](track, slot)
@@ -746,12 +907,15 @@ class Panel(Steps):
             raise Stop("failed")
 
     def aside(self, work):
-        """Do this in Session view, then go back to the view and track that were there before."""
+        """Do this in the view it needs, then go back to the view and track that were there before."""
         mode, track = self.mode(), self.selected()
         try:
             work()
         finally:
-            if mode != "1":
+            if mode == "1":
+                if self.mode() != "1":
+                    self.view(self.SESSION)
+            else:
                 self.view(self.NOTE)
                 if 0 <= track < 4:
                     self.choose(track)
@@ -858,6 +1022,211 @@ class Panel(Steps):
                 self.shifted(lambda: self.button(self.UNDO))
             raise Stop("changed")
 
+    def column(self, slot, keep):
+        """Press this slot on all four tracks at once, so that everything starts at the same bar. Tracks without a clip
+        there stop, or with `keep` go on with what they play."""
+        there = [self.exists(t, slot) for t in range(4)]
+        tracks = [t for t in range(4) if there[t] or not keep]
+        if not tracks:
+            raise Stop("gone")
+        def work():
+            self.view(self.SESSION)
+            stopped = not self.playing()
+            try:
+                for t in tracks:
+                    self.midi.packet(0x09, 0x90, 92 - 8 * t + slot, 100)
+                self.nap(0.05)
+            finally:
+                for t in tracks:
+                    self.midi.packet(0x08, 0x80, 92 - 8 * t + slot, 0)
+            if not self.wait(lambda: all((self.picked() or [None] * 4)[t] == slot for t in tracks), 0.6):
+                raise Stop("failed")
+            if stopped and any(there):                       # the first clip has started Move, and the others wait for the next bar
+                self.transport(False)
+                self.transport(True)
+                self.wait(lambda: all(Tracks.current(self.read(), t) == slot for t in tracks if there[t]))
+            for t in tracks:
+                self.expect(t, slot if there[t] else -1)
+                if not there[t]:
+                    self.tracks.empty[t] = slot
+        self.aside(work)
+
+    # ---- the mixer
+
+    def held(self, cc, work, first=0.06):
+        """Do this while a button is held."""
+        try:
+            self.midi.packet(0x0B, 0xB0, cc, 127)
+            self.nap(first)
+            return work()
+        finally:
+            self.midi.packet(0x0B, 0xB0, cc, 0)
+            self.nap(0.03)
+
+    def level(self, track, what):
+        mix = self.mixer(self.read())
+        if not mix:
+            raise Stop("unknown")
+        return mix[track][what]
+
+    def mute(self, track, on):
+        """Hold Mute and press the track's button."""
+        if self.level(track, 0) != on:
+            self.held(self.MUTE, lambda: self.button(43 - track))
+            if not self.wait(lambda: self.level(track, 0) == on, 0.6):
+                raise Stop("failed")
+
+    def solo(self, track, on):
+        """The same with Shift. Move solos one track at a time."""
+        if self.level(track, 1) != on:
+            self.held(self.SHIFT, lambda: self.held(self.MUTE, lambda: self.button(43 - track)))
+            if not self.wait(lambda: self.level(track, 1) == on, 0.6):
+                raise Stop("failed")
+
+    @classmethod
+    def clicks(cls, db):
+        """How many clicks of the wheel this volume is below the top."""
+        f = cls.FADER
+        i = next((i for i in range(len(f) - 1) if db >= f[i + 1]), len(f) - 2)
+        return 4 * (i + (f[i] - max(db, f[-1])) / (f[i] - f[i + 1]))
+
+    def volume(self, track, db):
+        """Hold the track's button and turn the volume wheel, until no click would come closer."""
+        def turn():
+            for _ in range(10):
+                now = self.level(track, 2)
+                k = int(round(self.clicks(now) - self.clicks(db)))
+                if not k:
+                    return
+                k = max(-60, min(60, k))
+                self.midi.packet(0x0B, 0xB0, self.VOLUME, k if k > 0 else 128 + k)
+                if not self.wait(lambda: self.level(track, 2) != now, 0.4):
+                    return                                   # at one of the ends
+        self.aside(lambda: self.held(43 - track, turn))
+        if abs(self.clicks(self.level(track, 2)) - self.clicks(db)) > 1.5:
+            raise Stop("failed")
+
+    def mute_pads(self, track, goals):
+        """Hold Mute and press these drum pads: [[pad, muted], ...]. Only the pads' lights tell which are muted."""
+        def wrong():
+            return [p for p, on in goals if self.surface.muted(p) != on]
+        def work():
+            self.steps_of(track)
+            if not self.drums(track):
+                raise Stop("track")
+            self.nap(0.04)
+            for _ in range(3):
+                todo = wrong()
+                if not todo:
+                    return
+                def press():
+                    for p in todo:
+                        self.midi.packet(0x09, 0x90, 68 + (p - 36) // 4 * 8 + (p - 36) % 4, 100)
+                        self.nap(0.02)
+                        self.midi.packet(0x08, 0x80, 68 + (p - 36) // 4 * 8 + (p - 36) % 4, 0)
+                        self.nap(0.02)
+                self.held(self.MUTE, press)
+                if self.wait(lambda: not wrong(), 0.4):
+                    return
+            raise Stop("failed")
+        self.aside(work)
+
+    def hear(self, track, note):
+        """Play a note on the track, as a keyboard connected to the Move would. By default the Move gives those to the
+        selected track. While recording, it would be recorded."""
+        if self.surface.recording():
+            raise Stop("recording")
+        self.choose(track)
+        pitch, velocity = note
+        self.nap(0.02)                                       # not together with a button: Move doesn't like that
+        try:
+            self.midi.packet(0x29, 0x90 | track, pitch, velocity)
+            self.nap(0.12 if self.drums(track) else 0.3)
+        finally:
+            self.midi.packet(0x28, 0x80 | track, pitch, 0)
+        self.nap(0.02)
+
+    # ---- the set's own settings, in the dialogs that Shift and a step open
+
+    def says_so(self, press, test, seconds=0.5):
+        """Do this, and tell whether Move then announces something that passes the test."""
+        before = self.surface.text()[0]
+        press()
+        return self.wait(lambda: self.surface.text()[0] != before and test(self.surface.text()[1]), seconds)
+
+    def dialog(self, step, names, work):
+        for _ in range(2):
+            if self.says_so(lambda: self.shifted(lambda: self.note(step, 100)), lambda t: t.startswith(names)):
+                break                                        # if it was open already, that has closed it
+        else:
+            raise Stop("failed")
+        try:
+            return work()
+        finally:
+            self.button(self.BACK)
+            self.nap(0.05)
+
+    def dial(self, step, name, what, goal, coarse, fine):
+        """Turn the wheel, and for less than a whole click also with Shift, until the value is there."""
+        def now():
+            song = self.song(self.read())
+            if not song:
+                raise Stop("unknown")
+            return song[what]
+        def turn(k):
+            was = now()
+            k = max(-60, min(60, k))
+            self.midi.packet(0x0B, 0xB0, self.WHEEL, k if k > 0 else 128 + k)
+            self.wait(lambda: now() != was)
+        def work():
+            for _ in range(24):                              # tempo goes up to 999
+                off = goal - now()
+                if abs(off) < fine / 2:
+                    return
+                if abs(off) >= coarse:
+                    turn(int(off / coarse))
+                else:
+                    self.held(self.SHIFT, lambda: turn(int(round(off / fine))), 0.12)
+            raise Stop("failed")
+        if abs(goal - now()) >= fine / 2:
+            self.dialog(step, (name,), work)
+
+    def place_in_menu(self):
+        m = re.search(r"\. (\d+) of \d+$", self.surface.text()[1])
+        if not m:
+            raise Stop("failed")
+        return int(m[1])
+
+    def scroll(self, to):
+        """Turn the wheel until Move says the menu is on this item, counted from 1."""
+        for _ in range(4):
+            k = to - self.place_in_menu()
+            if not k:
+                return
+            self.says_so(lambda: self.midi.packet(0x0B, 0xB0, self.WHEEL, k if k > 0 else 128 + k), lambda t: True, 0.3)
+        raise Stop("failed")
+
+    def key(self, root, scale, index):
+        """Root note and scale, in the menu of Shift and step 9: its second and third item. `index`: the scale's place in Move's list."""
+        def there(item):
+            song = self.song(self.read()) or {}
+            return song.get("root") == root if item == 2 else song.get("scale") == scale
+        def work():
+            for item, to in ((2, root + 1), (3, index + 1)):
+                if there(item):
+                    continue
+                self.scroll(item)
+                if not self.says_so(lambda: self.button(self.CLICK), lambda t: " of " in t):
+                    raise Stop("failed")
+                try:
+                    self.scroll(to)
+                    if not self.wait(lambda: there(item)):
+                        raise Stop("failed")
+                finally:
+                    self.says_so(lambda: self.button(self.BACK), lambda t: "Submenu" in t)
+        if not (there(2) and there(3)):
+            self.dialog(self.KEY_DIALOG, ("In-Key", "Chromatic"), work)
+
     def transport(self, on):
         if self.playing() != on:
             self.button(self.PLAY)
@@ -884,29 +1253,86 @@ class Panel(Steps):
         except (OSError, ValueError):
             return None, None
 
-    def open(self, uid):
-        """Press the set's pad in the Set Overview."""
+    def overview(self):
+        """Show the Set Overview."""
+        def press():
+            try:
+                self.midi.packet(0x0B, 0xB0, self.SHIFT, 127)
+                self.nap(0.06)
+                self.note(16, 100)
+            finally:
+                self.midi.packet(0x0B, 0xB0, self.SHIFT, 0)
+        for _ in range(3):
+            if self.says(press, self.SETS_VIEW):
+                break
+            self.button(self.VIEW)                           # it was there already, and so didn't say so
+            self.nap(0.15)
+        else:
+            raise Stop("view")
+        self.nap(0.05)
+
+    @staticmethod
+    def called(uid):
+        """The set's name: that of the folder in it."""
+        try:
+            name, = os.listdir(os.path.join(SETS, uid))
+            return name
+        except (OSError, ValueError):
+            raise Stop("set")
+
+    def set_pad(self, uid):
+        """The set's pad in the Set Overview, if that is sure."""
         places = self.places()
         at = places.get(uid)
         if at is None or not 0 <= at < 32 or list(places.values()).count(at) != 1:
             raise Stop("set")
+        return at, places
+
+    def copy_set(self, uid):
+        """In the Set Overview: hold Copy, press the set, then the next empty pad."""
+        (at, places), name = self.set_pad(uid), self.called(uid)
+        free = next((i % 32 for i in range(at + 1, at + 32) if i % 32 not in places.values()), None)
+        if free is None:
+            raise Stop("sets")
+        def work():
+            self.overview()
+            pads = self.surface.pads()
+            if not pads[at] or pads[free]:
+                raise Stop("set")
+            def press():
+                for pad, says in ((at, lambda t: t == name + " copied"), (free, lambda t: t.endswith(" pasted"))):
+                    if not self.says_so(lambda: self.note(68 + pad, 100), says, 1.0):
+                        raise Stop("failed")
+            self.held(self.COPY, press, 0.1)
+            if not self.wait(lambda: free in self.places().values(), 4.0):
+                raise Stop("failed")
+        self.aside(work)
+
+    def drop_set(self, uid):
+        """In the Set Overview: hold Delete and press the set's pad twice. In between Move asks, and says the set's name.
+        The open set can't go this way."""
+        (at, _), name = self.set_pad(uid), self.called(uid)
+        if at == self.shown()[0] or uid == self.shown()[1]:
+            raise Stop("open")
+        def work():
+            self.overview()
+            if not self.surface.pads()[at]:
+                raise Stop("set")
+            def press():
+                if not self.says_so(lambda: self.note(68 + at, 100), lambda t: t == "Press pad again to delete " + name, 1.0):
+                    raise Stop("failed")
+                self.note(68 + at, 100)
+            self.held(self.DELETE, press, 0.1)
+            if not self.wait(lambda: uid not in self.places(), 4.0):
+                raise Stop("failed")
+        self.aside(work)
+
+    def open(self, uid):
+        """Press the set's pad in the Set Overview."""
+        at, _ = self.set_pad(uid)
         if self.shown() != (at, uid):
             self.tracks.forget()
-            def overview():
-                try:
-                    self.midi.packet(0x0B, 0xB0, self.SHIFT, 127)
-                    self.nap(0.06)
-                    self.note(16, 100)
-                finally:
-                    self.midi.packet(0x0B, 0xB0, self.SHIFT, 0)
-            for _ in range(3):
-                if self.says(overview, self.SETS_VIEW):
-                    break
-                self.button(self.VIEW)                       # it was there already, and so didn't say so
-                self.nap(0.15)
-            else:
-                raise Stop("view")
-            self.nap(0.05)
+            self.overview()
             if not self.surface.pads()[at]:                  # an empty pad would start a new set
                 raise Stop("set")
             self.note(68 + at, 100)
@@ -1023,25 +1449,50 @@ class Editor:
 
     def __init__(self, steps, notes, halted=lambda: False):
         self.steps, self.notes, self.halted, self.clock, self.nap = steps, notes, halted, steps.clock, steps.nap
-        self.cell = steps.cell
+        self.cell, self.at, self.of = steps.cell, 0, 0
 
     def page(self, cell):
         return self.steps.place(cell)[0]
 
     made = False                                             # a new clip, that is
+    at, bare, lost = 0, False, 0                                  # may notes be made again without what was played on them? How many were?
+    report = staticmethod(lambda at, of: None)               # is told how far a change is
+
+    def again(self, n):
+        """Making n again loses its recorded pressure and bend."""
+        if n[4]:
+            if not self.bare:
+                raise Stop("pressure")
+            self.lost += 1
+
+    def expects(self, n):
+        self.at, self.of = 0, n
+        self.report(0, n)
+
+    def tick(self, n=1):
+        if self.of:
+            self.at = min(self.at + n, self.of)
+            self.report(self.at, self.of)
+
+    at_beat = staticmethod(lambda track: None)               # how far the playhead is into the track's clip, in beats
+
+    def playhead(self):
+        """The page it is on, or else the first."""
+        t = self.at_beat(self.where[0])
+        return 0 if t is None else self.page(self.cell(t))
 
     def aim(self, pitch):
         self.steps.select(pitch)
 
-    def begin(self, ops):
+    def begin(self, ops, loop=None):
         """In an empty slot the first step press makes the clip: one bar long, and it plays at once, also if Move was
-        stopped. Returns the changes that are left to do from there."""
+        stopped. Then it gets its loop. Returns the changes that are left to do from there."""
         s, (track, slot) = self.steps, self.where
         if not s.vacant(track, slot):
             return ops
         if any(a for a, _ in ops):
             raise Stop("changed")
-        if not all(0 <= b[1] < s.beats() - 1e-9 for _, b in ops):
+        if not all(0 <= b[1] < (loop[1] if loop else s.beats()) - 1e-9 for _, b in ops):
             raise Stop("end")
         first = min((b for _, b in ops), key=lambda b: b[1])
         cell, before = self.cell(first[1]), s.filled(s.read())[track]
@@ -1070,13 +1521,16 @@ class Editor:
             raise Stop("failed" if self.notes() else "link")
         self.nap(0.04)
         made = look() or []
+        why = loop and s.region(track, slot, *loop)
+        if why:
+            raise Stop(why)
         if len(made) == 1 and any(b is first for _, b in ops):
             return [[made[0][:4], b] if b is first else [None, b] for _, b in ops]
         return [[n[:4], None] for n in made] + ops           # a melodic step takes the last chord that was played: start over
 
     def now(self):
         if self.halted():
-            raise Stop("failed")
+            raise Stop("stopped")
         r = self.notes()
         for _ in range(30):                                  # Schwung can lose sight of the clip for a moment
             if r:
@@ -1117,26 +1571,56 @@ class Editor:
                 return r
             self.nap(0.01)
 
-    def remove(self, pitch, cell):
-        """Pressing a step that has hits takes away all of the pad's hits in it."""
-        self.steps.note(self.reach(pitch, cell), 100)
-        if not self.until(lambda ns: not any(x[0] == pitch and self.cell(x[1]) == cell for x in ns)):
+    def tap(self, pitch, cells):
+        """Tap these steps of a pad, all on one page."""
+        self.reach(pitch, cells[0])
+        self.steps.burst([self.steps.place(c)[1] for c in cells])
+
+    def remove(self, *hits):
+        """Pressing a step that has hits takes away all of the pad's hits in it. `hits` are [pitch, step]s."""
+        for _, pads in self.steps.pages(hits):
+            for pitch, cells in pads:
+                self.tap(pitch, cells)
+            there = {(p, c) for p, cells in pads for c in cells}
+            if not self.until(lambda ns: not any((x[0], self.cell(x[1])) in there for x in ns)):
+                raise Stop("failed")
+            self.tick(len(there))
+
+    def bare_pad(self, pitch):
+        """Delete and a pad takes away all of its hits in the clip, also those outside the loop."""
+        self.steps.check(*self.where)
+        self.steps.with_(self.steps.DELETE, self.steps.pad_of(pitch))
+        if not self.until(lambda ns: not any(x[0] == pitch for x in ns)):
             raise Stop("failed")
 
-    def add(self, to):
-        cell, before = self.cell(to[1]), self.now()
-        self.alone(to[0], cell, before)
-        button = self.reach(to[0], cell)
-        self.steps.note(button, 100)
-        made = self.until(lambda ns: next((x for x in ns if x[0] == to[0] and self.cell(x[1]) == cell), None))
-        if not made:
-            if len(self.now()) == len(before) + 1:           # it went somewhere else: the same press takes it away
-                self.steps.note(button, 100)
-            raise Stop("failed")
-        self.adjust(made, to)
+    def add(self, *hits, first=0):
+        """Make these hits, page by page: all of a page's are there almost at once, and then each gets its shape."""
+        want = {(b[0], self.cell(b[1])): b for b in hits}
+        if len(want) < len(hits):
+            raise Stop("crowded")
+        for _, pads in self.steps.pages(want, first):
+            before = self.now()
+            for pitch, cells in pads:
+                for cell in cells:
+                    self.alone(pitch, cell, before)
+            for pitch, cells in pads:
+                self.tap(pitch, cells)
+            keys = [(p, c) for p, cells in pads for c in cells]
+            def look(ns):
+                made = [next((x for x in ns if (x[0], self.cell(x[1])) == k), None) for k in keys]
+                return None not in made and made
+            made = self.until(look)
+            if not made:                                     # what went somewhere else goes again
+                was, now = {(x[0], self.cell(x[1])) for x in before}, {(x[0], self.cell(x[1])) for x in self.now()}
+                self.remove(*(k for k in now - was if k[0] in range(36, 52) and k not in keys))
+                raise Stop("failed")
+            self.shades([(n, want[k]) for n, k in zip(made, keys)])
+            for n, k in zip(made, keys):
+                self.adjust(self.find(n, self.now(), True), want[k])
+                self.tick()
 
     def turns(self, n, to):
-        dt = int(round((to[1] - n[1]) / self.NUDGE))
+        dt = int(round((to[1] - n[1]) / self.NUDGE)) if abs(to[1] - n[1]) > self.NUDGE / 2 + 1e-5 else 0    # halfway between two: either will do
         dv = int(round((to[3] - n[3]) / self.VEL)) if abs(to[3] - n[3]) > self.VEL / 2 + 0.02 else 0
         dl = int(round((to[2] - n[2]) / self.LEN)) if abs(to[2] - n[2]) > self.LEN / 2 + 1e-4 else 0
         limit, least = max(self.steps.end(*self.where), to[1] + to[2]) + 1e-6, self.LEAST
@@ -1157,6 +1641,42 @@ class Editor:
         """Recorded a hair before the loop's start, by a note on its first beat. Anything further ahead of a later
         start is just a note in the bar before."""
         return start - (1e-3 if start else 0.05) < t < start - 1e-9
+
+    def restart(self, before):
+        """A hit from a hair before the start can be the rest of one that was held past the end. Move takes it away when
+        that one is changed. So it is made again, on the first step. Returns those hits, as they were."""
+        start, again = self.steps.start(*self.where), []
+        for n in before:
+            if self.early(n[1], start) and n[2] > 1e-5:
+                if not any(x[0] == n[0] and (self.early(x[1], start) or self.cell(x[1]) == self.cell(start)) for x in self.now()):
+                    self.lost += bool(n[4])
+                    self.add([n[0], start, n[2], n[3]])
+                    again.append(n)
+        return again
+
+    def like(self, notes, loop):
+        """Is the clip as it was then? The page's values can be a hair off, as the Move's knobs turn in small steps."""
+        r, s = self.notes(), self.steps
+        if not r or r[:2] != self.where or len(r[2]) != len(notes) or abs(s.start(*self.where) - loop[0]) > 1e-3 or abs(s.end(*self.where) - loop[1]) > 1e-3:
+            return False
+        left = list(r[2])
+        for n in notes:
+            m = next((m for m in left if m[0] == n[0] and abs(m[1] - n[1]) < 0.0015 and abs(m[2] - n[2]) < 0.027 and abs(m[3] - n[3]) < 0.6), None)
+            if not m:
+                return False
+            left.remove(m)
+        return True
+
+    def rewind(self, track, slot, notes, loop, most):
+        self.where = (track, slot)
+        self.expects(len(notes))
+        want, seen = {(n[0], round(n[1], 2)) for n in notes}, [0]
+        def step():
+            now, seen[0] = self.now(), seen[0] + 1
+            if seen[0] % 8 == 1:                             # how many are back in their place
+                self.at = 0
+                self.tick(len(want & {(n[0], round(n[1], 2)) for n in now}))
+        return self.steps.rewind(track, slot, lambda: self.like(notes, loop), self.notes, most, step)
 
     def within(self, notes):
         """Nothing before the loop's start: the steps there don't belong to the loop."""
@@ -1201,10 +1721,11 @@ class Editor:
                     self.cc(shift, 127)
                     self.nap(0.02)
                 for _ in range(abs(n)):
+                    before = self.steps.surface.text()[0]
                     self.arrow(n)
                     if not tested:
                         tested = True
-                        if not moves():
+                        if not moves() and not (self.nudged(before) and any(moves() for _ in range(4))):
                             self.steps.page = None
                             return False
             finally:
@@ -1212,6 +1733,11 @@ class Editor:
                     self.nap(0.02)
                     self.cc(shift, 0)
         return True
+
+    def nudged(self, before):
+        """Does Move say it has? Once in a few hundred times the notes come through a good while later."""
+        at, words = self.steps.surface.text()
+        return at != before and "nudged" in words
 
     def turn(self, cc, n):
         while n:
@@ -1321,21 +1847,74 @@ class Editor:
         if abs(n[1] - to[1]) > self.NUDGE * 1.51 or abs(n[3] - to[3]) > 1:
             raise Stop("failed")
 
+    lane = staticmethod(lambda n: n[0])                      # notes that can be held together have the same
+
+    def front(self, n):
+        return self.reach(n[0], self.cell(n[1]))
+
+    def shades(self, pairs):
+        """Notes that only get another velocity: all of a page that get louder, or softer, go in one hold. adjust() then
+        sees to what isn't quite right."""
+        groups = {}
+        for n, to in pairs:
+            dt, dv, dl = self.turns(n, to)
+            if dv and not dt and not dl:
+                groups.setdefault((self.page(self.cell(n[1])), self.lane(n), dv > 0), []).append((abs(dv), n))
+        for (_, _, up), some in sorted(groups.items()):
+            if len(some) > 1:
+                self.shade(sorted(some), 1 if up else -1)
+
+    def shade(self, some, way):
+        """Hold the steps of all of these, turn Volume, and let each go when it has had its clicks. some: [(clicks, note)],
+        those with the fewest first."""
+        midi, down, turned, changed = self.steps.midi, [], some[0][0], False
+        def there(ns, clicks):
+            now = [next((x for x in ns if x[0] == n[0] and abs(x[1] - n[1]) < 1e-4), None) for _, n in some]
+            return all(x and self.louder(n, way * clicks(dv))(x) for x, (dv, n) in zip(now, some))
+        self.front(some[0][1])
+        began = self.clock()
+        try:
+            for _, n in some:
+                down.append(16 + self.steps.place(self.cell(n[1]))[1])
+                midi.packet(0x09, 0x90, down[-1], 100)
+                self.nap(0.004)
+            self.nap(0.08)
+            self.turn(self.VOLUME, way * turned)
+            changed = self.until(lambda ns: there(ns, lambda dv: turned), 0.6)
+            if not changed:                                  # turned on, it could be the Move's own volume that changes
+                raise Stop("failed")
+            for dv, _ in some:
+                if dv > turned:
+                    self.turn(self.VOLUME, way * (dv - turned))
+                    turned = dv
+                midi.packet(0x08, 0x80, down[0], 0)
+                down.pop(0)
+                self.nap(0.004)
+        finally:
+            if down and not changed:                         # let go sooner, that is a tap: it would delete them
+                self.nap(max(0, 0.75 - (self.clock() - began)))
+            for button in down:
+                midi.packet(0x08, 0x80, button, 0)
+        self.until(lambda ns: there(ns, lambda dv: dv))
+        self.nap(0.03)
+
     def clear(self, n, to, notes):
         """Can n be nudged to its new place without touching another hit on its pad?"""
         lo, hi = min(n[1], to[1]), max(n[1], to[1])
         return not any(x is not n and x[0] == n[0] and x[1] < hi + 1e-3 and x[1] + x[2] > lo + 1e-3 for x in notes)
 
-    def apply(self, track, slot, ops):
-        """Returns None, or the problem that stopped it."""
+    def apply(self, track, slot, ops, loop=None):
+        """Returns None, or the problem that stopped it. `loop` is for a new clip."""
         self.where = (track, slot)
         try:
             if any(n and n[0] not in range(36, 52) for op in ops for n in op):
                 raise Stop("range")
-            ops = self.begin(ops)
+            ops = self.begin(ops, loop)
             notes = notes0 = self.now()
             ops = self.fit(ops)
-            self.within([self.find(a, notes) for a, _ in ops if a] + [b for _, b in ops if b])
+            out = [self.find(a, notes) for a, b in ops if not b]
+            whole_pads = {n[0] for n in out if all(o in out for o in notes if o[0] == n[0])}
+            self.within([self.find(a, notes) for a, b in ops if a and (b or a[0] not in whole_pads)] + [b for _, b in ops if b])
             gone, adds, trims, moves, rest = [], [], [], [], []
             for a, b in ops:                                 # nothing is touched unless all of it is as expected
                 n = a and self.find(a, notes)
@@ -1343,27 +1922,36 @@ class Editor:
                     if abs(b[1] - n[1]) <= self.NUDGE / 2 + 1e-6:
                         (trims if b[2] < n[2] - self.LEN / 2 else rest).append((a, b))
                     elif self.page(self.cell(b[1])) != self.page(self.cell(n[1])) or abs(b[1] - n[1]) > 4 * self.CELL + 1e-6:
-                        if n[4]:
-                            raise Stop("pressure")           # making it again would lose what was played
+                        self.again(n)
                         gone.append(n)
                         adds.append(b)
                     else:
                         moves.append((a, b))
                 else:
-                    if a and b and n[4]:
-                        raise Stop("pressure")
+                    if a and b:
+                        self.again(n)
                     gone += [n] if a else []
                     adds += [b] if b else []
             cells = {(n[0], self.cell(n[1])) for n in gone}
             if any((n[0], self.cell(n[1])) in cells and n not in gone for n in notes):
                 raise Stop("crowded")                        # another hit would go with it
+            if len({(b[0], self.cell(b[1])) for b in adds}) < len(adds):
+                raise Stop("crowded")
             for a, _ in trims + moves + rest:
                 n = self.find(a, notes)
                 self.alone(n[0], self.cell(n[1]), notes, n)
-            for pitch, cell in sorted(cells, key=lambda c: (self.page(c[1]), c[0], c[1])):
-                self.remove(pitch, cell)
+            self.expects(len(cells) + len(trims + moves + adds + rest))
+            whole_pads = {p for p, _ in cells if all(n in gone for n in notes if n[0] == p)}     # now also what is made again
+            for pitch in sorted(whole_pads):
+                self.bare_pad(pitch)
+                self.tick(sum(p == pitch for p, _ in cells))
+            if whole_pads:
+                cells = {c for c in cells if c[0] not in whole_pads}
+                self.nap(0.12)                               # their lights blink, and the lights tell which pad is selected
+            self.remove(*cells)
             for a, b in trims:
                 self.adjust(self.find(a, self.now(), True), b)
+                self.tick()
             # Hits moving right go last one first, so none has to pass another that is also moving.
             right = sorted((m for m in moves if m[1][1] > m[0][1]), key=lambda m: -m[0][1])
             left = sorted((m for m in moves if m[1][1] <= m[0][1]), key=lambda m: m[0][1])
@@ -1373,21 +1961,26 @@ class Editor:
                 if self.clear(n, b, notes):
                     self.alone(n[0], self.cell(b[1]), notes, n)
                     self.adjust(n, b)
-                elif n[4]:
-                    raise Stop("pressure")
                 else:
-                    self.remove(n[0], self.cell(n[1]))
+                    self.again(n)
+                    self.of += 1
+                    self.remove((n[0], self.cell(n[1])))
                     adds.append(b)
-            for b in sorted(adds, key=lambda b: (self.page(self.cell(b[1])), b[0], b[1])):
-                self.add(b)
+                    continue
+                self.tick()
+            self.add(*adds, first=self.playhead())
+            now = self.now()
+            self.shades([(self.find(a, now, True), b) for a, b in rest])
             for a, b in rest:
                 self.adjust(self.find(a, self.now(), True), b)
+                self.tick()
             # A hit on its way to its place may have cut another one short, also one that isn't being edited.
             ours = [self.find(a, notes0) for a, _ in ops if a]
             pads = {n[0] for pair in ops for n in pair if n}
             start = self.steps.start(*self.where)
             for b in [b for _, b in trims + moves] + adds + [n for n in notes0 if n[0] in pads and n not in ours and n[1] > start - 1e-9]:
                 self.adjust(self.find(b, self.now(), True), b)
+            self.restart([n for n in notes0 if n not in gone])
             notes = self.now()
             if any(self.turns(self.find(b, notes, True), b)[2] for _, b in ops if b):
                 raise Stop("failed")
@@ -1396,8 +1989,7 @@ class Editor:
             return e.args[0]
 
     def clean(self, left):
-        for pitch, cell in sorted(left, key=lambda c: (self.page(c[1]), c[0], c[1])):
-            self.remove(pitch, cell)
+        self.remove(*left)
 
     def copies(self, pitch):
         return pitch in range(36, 52)
@@ -1459,7 +2051,8 @@ class Keys(Editor):
     # ---- pads
 
     def aim(self, pitch):
-        """The step takes the pitch that was played last, whatever that is. It is changed afterwards."""
+        """The step takes what was played last. Changed afterwards, if no pad has this pitch."""
+        self.pad(self.choose(pitch)[0], False)
 
     def forget(self):
         self.memo.clear()
@@ -1512,12 +2105,9 @@ class Keys(Editor):
         pad = min(pads, key=lambda p: (pads[p] in avoid, abs(pads[p] - pitch), p))
         return pad, pads[pad]
 
-    def pad(self, n):
-        self.steps.midi.packet(0x09, 0x90, n, 100)
-        try:
-            self.nap(0.03)
-        finally:
-            self.steps.midi.packet(0x08, 0x80, n, 0)
+    def pad(self, n, held=True):
+        """With Shift it makes no sound. It still counts as the note that was played last, and works on a held step."""
+        self.steps.with_(self.steps.SHIFT, n, held)
         self.nap(0.02)
 
     # ---- during a hold; `mine` are the notes it has, as they are now
@@ -1558,6 +2148,11 @@ class Keys(Editor):
             return self.now()
         except Stop:
             return other
+
+    lane = staticmethod(lambda n: 0)                         # a step holds all of its notes
+
+    def front(self, n):
+        return self.reach(self.cell(n[1]))
 
     def reach(self, cell):
         self.steps.check(*self.where)
@@ -1643,10 +2238,11 @@ class Keys(Editor):
 
     # ---- what can be done to a step
 
-    def wipe(self, cell):
-        """Tap the step: all of its notes go."""
-        self.steps.note(self.reach(cell), 100)
-        if not self.until(lambda ns: not any(self.cell(n[1]) == cell for n in ns)):
+    def wipe(self, *cells):
+        """Tap these steps of one page: all of their notes go."""
+        self.reach(cells[0])
+        self.steps.burst([self.steps.place(c)[1] for c in cells])
+        if not self.until(lambda ns: not any(self.cell(n[1]) in cells for n in ns)):
             raise Stop("failed")
 
     def drop(self, cell, gone):
@@ -1701,25 +2297,56 @@ class Keys(Editor):
                 return c
         return None
 
-    def fresh(self, cell, pitch):
-        """During a hold of an empty step: a new note as near to the pitch as the pads allow."""
+    def make(self, pitch, *cells):
+        """New notes in empty steps of one page, as near to the pitch as the pads allow: a tapped step takes the note
+        that was played last."""
         before = self.now()
-        held = {n[0] for n in self.sounding(cell, before)}
+        held = {n[0] for c in cells for n in self.sounding(c, before)}
         if not self.memo.get("seen"):                        # nor that note in another octave, as long as that isn't sure
             held = {p for p in range(128) if p % 12 in {h % 12 for h in held}}
-        pad, plays = self.choose(pitch, held)                # not a pitch that is sounding there: it would be cut
-        new = self.press(pad, plays, before)
-        if not new:
-            raise Stop("failed")
-        return new
+        def look(ns):
+            new = [[n for n in ns if self.cell(n[1]) == c] for c in cells]
+            return all(new) and new
+        for _ in range(3):
+            pad, plays = self.choose(pitch, held)            # not a pitch that is sounding there: it would be cut
+            self.pad(pad, False)
+            self.reach(cells[0])
+            self.steps.burst([self.steps.place(c)[1] for c in cells])
+            new = self.until(look)
+            if not new:
+                raise Stop("failed")
+            if all(len(n) == 1 for n in new):
+                self.learn(pad, plays, new[0][0][0])
+                return [n for n, in new]
+            self.wipe(*cells)                                # a chord that someone played before: the pad came too late
+        raise Stop("failed")
 
     def sounding(self, cell, notes):
         return [n for n in notes if n[1] < (cell + 1) * self.CELL and n[1] + n[2] > cell * self.CELL]
 
     def create(self, cell, b):
-        """Make b, starting from an empty step. That takes two holds: in the one that adds the note it doesn't count
-        as held yet, and arrows would show another bar."""
-        self.adjust([(self.holding(cell, lambda mine: self.fresh(cell, b[0])), b)])
+        """Make b, starting from an empty step."""
+        self.adjust([(self.make(b[0], cell)[0], b)])
+
+    def fill(self, adds):
+        """Make all of these, on one page: first one note for every empty step, those of a pitch together."""
+        taken, groups, more = {self.cell(n[1]) for n in self.now()}, {}, []
+        for b in sorted(adds, key=lambda b: (b[1], b[0])):
+            cell = self.cell(b[1])
+            groups.setdefault(b[0], []).append(b) if cell not in taken else more.append(b)
+            taken.add(cell)
+        for pitch, some in groups.items():
+            while some:                                      # one at a time if it isn't sure that a pad has this pitch
+                n = len(some) if self.memo.get("seen", {}).get(self.choose(pitch)[0]) == pitch else 1
+                made = list(zip(self.make(pitch, *(self.cell(b[1]) for b in some[:n])), some))
+                self.shades(made)
+                for new, b in made:
+                    self.adjust([(new, b)])
+                    self.tick()
+                some = some[n:]
+        for b in more:
+            self.add(b)
+            self.tick()
 
     def sure(self, cell):
         """In a chord, a pad that plays another octave than thought could take the wrong note away. So before the
@@ -1731,8 +2358,10 @@ class Keys(Editor):
         empty = self.empty(notes)
         if not empty:
             raise Stop("crowded")
-        c = min(empty.intersection(self.steps.beside(cell)) or empty, key=lambda c: (len(self.sounding(c, notes)), abs(c - cell)))
-        self.holding(c, lambda mine: self.fresh(c, 60))
+        t, size = self.at_beat(self.where[0]), self.steps.end(*self.where) - self.steps.start(*self.where)
+        soon = lambda c: 0 if t is None else -((c * self.CELL - t) % size)  # not where the playhead is about to come by
+        c = min(empty.intersection(self.steps.beside(cell)) or empty, key=lambda c: (len(self.sounding(c, notes)), soon(c), abs(c - cell)))
+        self.make(60, c)
         self.wipe(c)
 
     def join(self, cell, b):
@@ -1784,8 +2413,7 @@ class Keys(Editor):
                 whole.append(stay)
                 continue
             for n, b in stay:
-                if n[4]:
-                    raise Stop("pressure")                   # making it again would lose what was played
+                self.again(n)
                 gone.append(n)
                 adds.append(b)
         # A step's notes may only arrive where nothing is waiting to leave: from then on they'd be held together.
@@ -1794,8 +2422,8 @@ class Keys(Editor):
             free = next((g for g in whole if not any(o is not g and self.cell(o[0][0][1]) == self.cell(g[0][1][1]) for o in whole)), None)
             if free is None:
                 free = whole[0]
-                if any(n[4] for n, _ in free):
-                    raise Stop("pressure")
+                for n, _ in free:
+                    self.again(n)
                 gone += [n for n, _ in free]
                 adds += [b for _, b in free]
             else:
@@ -1803,18 +2431,22 @@ class Keys(Editor):
             whole.remove(free)
         return gone, order, adds
 
-    def apply(self, track, slot, ops):
-        """Returns None, or the problem that stopped it."""
+    def apply(self, track, slot, ops, loop=None):
+        """Returns None, or the problem that stopped it. `loop` is for a new clip."""
         self.where = (track, slot)
         try:
-            ops = self.begin(ops)
+            ops = self.begin(ops, loop)
             notes = self.now()
             self.within([self.find(a, notes) for a, _ in ops if a] + [b for _, b in ops if b])
             if any(b and not 0 <= b[0] <= 127 for _, b in ops):
                 raise Stop("range")
             ops = self.fit(ops)
             touched = [self.find(a, notes) for a, _ in ops if a]
-            want = [n for n in notes if n not in touched] + [[*b[:4], False] for _, b in ops if b]
+            want = [list(n) for n in notes if n not in touched] + [[*b[:4], False] for _, b in ops if b]
+            start = self.steps.start(*self.where)
+            for w in want:                                   # a note from before the first step ends where another starts
+                if w[1] < start - 1e-9:
+                    w[2] = min([w[2]] + [b[1] - w[1] for _, b in ops if b and b[0] == w[0]])
             gone, whole, adds = self.plan(notes, ops)
             self.pads()                                      # stops here if the pads can't be read
             # Nothing is touched unless every note that needs a spare step has one.
@@ -1822,17 +2454,25 @@ class Keys(Editor):
                 near = [n for n in want if self.cell(n[1]) == self.cell(b[1]) and n[0] != b[0]]
                 if near and not self.alike(near, b) and self.spare(b, [n for n in want if n[:4] != b[:4]]) is None:
                     raise Stop("crowded")
-            for cell in sorted({self.cell(n[1]) for n in gone}):
-                out = [n for n in gone if self.cell(n[1]) == cell]
-                if len(out) == sum(self.cell(n[1]) == cell for n in notes):
-                    self.wipe(cell)
-                else:
-                    self.drop(cell, out)
+            self.expects(len(gone) + sum(map(len, whole)) + len(adds))
+            out = {}
+            for n in gone:
+                out.setdefault(self.cell(n[1]), []).append(n)
+            whole_steps = [(0, c) for c in out if len(out[c]) == sum(self.cell(n[1]) == c for n in notes)]
+            for _, [(_, cells)] in self.steps.pages(whole_steps):
+                self.wipe(*cells)
+                self.tick(sum(len(out.pop(c)) for c in cells))
+            for cell in sorted(out):
+                self.drop(cell, out[cell])
+                self.tick(len(out[cell]))
+            self.shades([pairs[0] for pairs in whole])
             for pairs in whole:
                 self.adjust(pairs)
-            for b in sorted(adds, key=lambda b: (self.page(self.cell(b[1])), b[1], b[0])):
-                self.add(b)
-            self.mend(want)
+                self.tick(len(pairs))
+            for _, [(_, cells)] in self.steps.pages({(0, self.cell(b[1])) for b in adds}, self.playhead()):
+                self.fill([b for b in adds if self.cell(b[1]) in cells])
+            again = self.restart(notes)
+            self.mend([[w[0], start, *w[2:]] if w[1] < start - 1e-9 and any(w[0] == n[0] for n in again) else w for w in want])
             return None
         except Stop as e:
             return e.args[0]
@@ -1840,17 +2480,20 @@ class Keys(Editor):
     def mend(self, want):
         """A note on its way to its place can have cut another one short. Then see that all is as it should be."""
         start = self.steps.start(*self.where)
-        for w in want:
+        def kept():                                          # what was left of a note from before the start can go, too
+            return [w for w in want if w[2] > 1e-5 or any(n[0] == w[0] and n[1] < start - 1e-9 for n in self.now())]
+        for w in kept():
             n = self.find(w, self.now(), True)
             if self.turns(n, w)[2] and n[1] > start - 1e-9:
                 if sum(self.cell(x[1]) == self.cell(n[1]) for x in self.now()) == 1:
                     self.adjust([(n, w)])
-                elif n[4]:
+                elif n[4] and not self.bare:
                     raise Stop("failed")
                 else:
+                    self.lost += bool(n[4])
                     self.drop(self.cell(n[1]), [n])
                     self.add(w)
-        notes = self.now()
+        want, notes = kept(), self.now()
         ok = len(notes) == len(want) and all(not self.turns(n, w)[2] and abs(n[3] - w[3]) < 1.1 for w in want for n in [self.find(w, notes, True)])
         if not ok:
             raise Stop("failed")
@@ -1858,8 +2501,8 @@ class Keys(Editor):
     # ---- for double()
 
     def clean(self, left):
-        for cell in sorted({c for _, c in left}):
-            self.wipe(cell)
+        for _, [(_, cells)] in self.steps.pages({(0, c) for _, c in left}):
+            self.wipe(*cells)
 
     def copies(self, pitch):
         return 0 <= pitch <= 127
@@ -1867,31 +2510,53 @@ class Keys(Editor):
 
 class Presser(threading.Thread):
     """Does the button presses, one job after another, while the main loop keeps reporting."""
-    panel = None
+    panel = work = None
+    beat = staticmethod(lambda: None)                        # since Play. None if stopped
+    # What Move's Undo would take back instead of a deleted or pasted clip
+    CHANGES = "mute", "solo", "volume", "pads", "tempo", "groove", "key", "copyset", "dropset"
 
-    def __init__(self, midi, tracks=None, playing=None):
+    def __init__(self, midi, tracks=None, playing=None, beat=lambda: None):
         super().__init__(daemon=True)
+        self.beat = beat
         self.panel = Panel(midi, tracks, playing) if tracks else None
         self.taken, self.refused = [], {}                    # what Move's Undo would take back, latest last
+        self.trail = None                                    # (clip, hands, steps): how far Undo can go back through what was done from here
         self.midi, self.jobs, self.done, self.halt, self.working = midi, queue.Queue(), {}, threading.Event(), False
-        self.link, self.doubled, self.arrived, self.memo = Link(), None, False, {}
+        self.link, self.doubled, self.arrived, self.memo, self.quit = Link(), None, False, {}, threading.Event()
         self.start()
+
+    def cancel(self):
+        """Stop at the next safe point. Changes that wait in line were made with this one in mind, so they go too."""
+        if self.busy:
+            self.quit.set()
 
     @property
     def busy(self):
         return self.working or not self.jobs.empty()
 
     def editor(self, steps, track):
-        if steps.drums(track):
-            return Editor(steps, self.link.read, self.halt.is_set)
-        return Keys(steps, self.link.read, self.halt.is_set, self.memo, octave)
+        halted = lambda: self.halt.is_set() or self.quit.is_set()
+        e = Editor(steps, self.link.read, halted) if steps.drums(track) else Keys(steps, self.link.read, halted, self.memo, octave)
+        e.report = lambda at, of: setattr(self, "work", [at, of])
+        def at_beat(t):
+            beat, tracks = self.beat(), self.panel and self.panel.tracks
+            loop = beat is not None and tracks and tracks.now[t] is not None and steps.loop(steps.read(), t, tracks.now[t])
+            return loop[0] + (beat - tracks.since[t]) % (loop[1] - loop[0]) if loop else None
+        e.at_beat = at_beat
+        return e
 
     def act(self, p):
         act, at, hands = p["act"], (p["track"], p["slot"]), self.panel.surface.hands()
+        if act != "hear":
+            self.trail = None
         undoes = act in ("undelete", "unpaste")
         if undoes and self.taken[-1:] != [(act, at, hands)]:
             return "changed"                                 # Undo would take back something else
-        why = self.panel.do(act, *at, p.get("set"), p.get("from"))
+        why = self.panel.do(act, *at, p.get("set"), p.get("from"), p.get("value"))
+        if act in self.CHANGES:
+            self.taken, self.doubled = [], None
+        if act == "key":
+            self.memo.clear()                                # the pads play something else now
         if undoes or act in ("delete", "paste", "open"):
             self.doubled = None
             if why or act == "open":
@@ -1911,15 +2576,28 @@ class Presser(threading.Thread):
         steps, at = Steps(self.midi), (p["track"], p["slot"])
         steps.tracks = self.panel and self.panel.tracks
         self.taken = []
+        steps.heard()
+        hands = steps.surface.hands()
+        trail = self.trail[2] if self.trail and self.trail[:2] == (at, hands) else 0
+        if "rewind" in p:
+            why = self.editor(steps, at[0]).rewind(*at, *p["rewind"], trail) if trail else "changed"
+            if why != "changed" or "ops" not in p:
+                self.trail, self.doubled = (at, hands, trail), None
+                return why
         why = self.change(steps, at, p)
+        self.trail = (at, hands, trail + 8 + 4 * len(p.get("ops", p.get("hits", ()))))
         if why in ("pad", "bar", "failed", "changed"):       # because the clip has stopped or the view has changed?
             why = steps.problem(*at) or why
         return why
 
     def change(self, steps, at, p):
         if "ops" in p:
-            self.doubled, e = None, self.editor(steps, at[0])
-            why = e.apply(*at, p["ops"])
+            self.doubled, e, hands = None, self.editor(steps, at[0]), steps.surface.hands()
+            e.bare = p.get("bare", False)
+            why = e.apply(*at, p["ops"], p.get("loop"))
+            self.lost = e.lost
+            if why == "changed" and e.at and steps.surface.hands() == hands:
+                why = "failed"                               # by what was done here, that is
             self.arrived |= e.made                           # a clip that has just been made: no need to doubt it
             return why
         if steps.vacant(*at):
@@ -1934,7 +2612,7 @@ class Presser(threading.Thread):
             return why
         if "undouble" in p:
             if doubled and doubled[:2] == (at, steps.surface.hands()):
-                return steps.undouble(*at, p["undouble"], doubled[2])
+                return steps.undouble(*at, p["undouble"], self.link.read, doubled[2])
             return steps.region(*at, steps.start(*at), p["undouble"])
         if "dup" in p:
             why, self.slot = steps.duplicate(*at)
@@ -1949,9 +2627,9 @@ class Presser(threading.Thread):
             p = self.jobs.get()
             if p is None:
                 return
-            self.working, self.slot, self.missed = True, None, 0
+            self.working, self.slot, self.missed, self.lost = True, None, 0, 0
             try:
-                why = self.act(p) if "act" in p else self.do(p)
+                why = "stopped" if self.quit.is_set() else self.act(p) if "act" in p else self.do(p)
             except Exception:
                 why = "failed"
             last = p["id"]
@@ -1966,8 +2644,11 @@ class Presser(threading.Thread):
                     self.halt.set()
                 else:
                     last = q["id"]
+            if self.jobs.empty():
+                self.quit.clear()
+            self.work = None
             time.sleep(0.06)                                 # let the last change come through first
-            self.done, self.working = {"id": last, "problem": why, "slot": self.slot, "missed": self.missed, "refused": self.refused}, False
+            self.done, self.working = {"id": last, "problem": why, "slot": self.slot, "missed": self.missed, "lost": self.lost, "refused": self.refused}, False
 
     def close(self):
         self.halt.set()
@@ -2011,7 +2692,7 @@ def main():
     heard = said = polled = linked = 0.0
     watch, ready, done, presser = None, None, {}, None
     saved, looked, link = None, -1.0, Link()
-    tracks, surface, started = Tracks(), Surface(), False
+    tracks, surface, started, mutes = Tracks(), Surface(), False, Mutes()
     heard = time.monotonic()
     try:
         while True:
@@ -2030,8 +2711,10 @@ def main():
                     if "watch" in msg:
                         watch, polled = msg["watch"], 0.0
                     if "press" in msg:
-                        presser = presser or Presser(midi, tracks, lambda: shm[PLAYING] == 1)
+                        presser = presser or Presser(midi, tracks, lambda: shm[PLAYING] == 1, lambda: clock.beat(time.monotonic()))
                         presser.jobs.put(msg["press"])
+                    if msg.get("cancel") and presser:
+                        presser.cancel()
             now = time.monotonic()
             if now - heard > SILENCE:
                 return
@@ -2044,14 +2727,16 @@ def main():
             if midi and now - polled > 0.15 and not (presser and presser.busy):
                 polled = now
                 ready = steps.problem(watch["track"], watch["slot"]) if watch else None
+                mutes.look(Steps._read(), midi.state(), surface)
             if now - looked > 0.5:
                 was, saved, looked = saved, saved_version(), now
                 if was and saved and was.split(":")[0] != saved.split(":")[0]:
                     tracks.forget()                          # another set
+                    mutes.forget()
             if now - linked > 0.02:
                 linked, b = now, Steps._read()
                 tracks.update(b, playing, started, clock.beat(now), surface.pads())
-                tracks.follow(b, clock.beat(now), surface.steps(), surface.first_bar())
+                tracks.follow(b, clock.beat(now), surface.steps(), surface.first_bar() and any(surface.arrows()))   # Shift puts both out
                 started = False
                 clip = link.poll(now, saved and saved.split(":")[0])
                 if clip:
@@ -2060,6 +2745,7 @@ def main():
                 said = now
                 b, info = clock.beat(now), Steps._read()
                 say(playing=playing, beat=b, bps=1 / (clock.period * 24), steps=(ready or "ok") if watch else None, done=done, saved=saved, link=link.ok, filled=Steps.filled(info), meter=Steps.meter(info), grid=Steps.grid(info),
+                    mix=Steps.mixer(info), song=Steps.song(info), mutes=mutes.now, work=presser and presser.work, rec=surface.recording(),
                     track=struct.unpack_from("b", info, Steps.SELECTED)[0], now=tracks.now, next=tracks.next, empty=tracks.empty, since=[round(x, 3) for x in tracks.since])
     except Exception as e:
         say(error=str(e))
