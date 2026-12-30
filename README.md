@@ -43,7 +43,10 @@ there shows up here. The text next to the buttons says "Live both ways", or what
 
 **Editing**
 
-- The Move has to be in step view with a 1/16 grid, on the clip shown here (a click on it does that), and not recording.
+- The Move has to be in step view, on the clip shown here (a click on it does that), and not recording.
+- **Grid** follows the Move's own Step Grid (Shift + step 3 there), all six of them: 1/8T, 1/16, 1/16T, 1/32, 1/32T and
+  1/64. A new note is one step long. With Editor Link you can draw on another grid here; the Move's stays as it is. A
+  grid that doesn't divide a bar evenly, such as 1/8T in 7/8, can't be used live.
 - Edits are made with the Move's own pads, steps, arrows, Volume, wheel and buttons, so its Undo works too. Before each
   press the editor checks on the Move's lights which pad and bar are showing, and stops if it can't tell.
 - − and + remove or add a bar at the end. A removed bar keeps its notes, and they come back with the bar.
@@ -68,12 +71,13 @@ there shows up here. The text next to the buttons says "Live both ways", or what
   **Loop from bar** moves the loop and keeps its length. **Bars** takes any length in 1/16 steps, such as 1.5.
 - Any time signature works. It is set on the Move, in Workflow Settings (Shift + step 3), and the editor follows. Clips
   made before keep their length, so they may not be whole bars in the new one. Tried in 3/4, 5/4, 7/8 and 11/8.
-- Can't be changed live, so only shown: clips whose loop doesn't start on a 1/16 step, audio clips.
+- Can't be changed live, so only shown: clips whose loop doesn't start on one of the Move's steps, audio clips.
 - A note played right on the first beat is sometimes recorded a hair before the loop starts. The Move's steps can't reach
   such a note, so it can't be changed here. Double loop adds its copy, unless that pad or pitch has another on that step.
-- The Move's own limits: two hits on one pad within the same step can only be deleted together, and a hit with recorded
-  pressure can't be moved to another pad, past another hit or more than a beat away. On melodic tracks the same pitch
-  twice in one step can't be changed, and a note with recorded pressure or bend only together with the rest of its step.
+- The Move's own limits: two hits on one pad within the same step can only be deleted together (a finer step grid may put
+  them in steps of their own), and a hit with recorded pressure can't be moved to another pad, past another hit or more
+  than four steps away. On melodic tracks the same pitch twice in one step can't be changed, and a note with recorded
+  pressure or bend only together with the rest of its step.
 
 **A set that can't be opened on the Move** (without a live connection) is edited as a file: **Save to Move** writes it, after copying the current version to
 `backups/<set id>/`. "Restore backup" goes back. A save is refused if the clips you edited also changed on the Move.
